@@ -196,7 +196,7 @@ references:
   c2: Historical-only schema name; no C2/C3 dispatch or lifecycle writes.
   megavault: /home/daniele/MegaVault/megavault.sqlite
 freshness:
-  reviewed_commit: 2d0109432892bdccb826f326c411f4686c30c498
+  reviewed_commit: c5ddcabd617d233f6be673b370390811ce3d6328
   watch_paths:
   - github_credentials.py
   - private_bootstrap.py
@@ -225,6 +225,8 @@ validation_hooks:
   cwd: .
   safe: true
 change_verification:
+- paths: ["README.md"]
+  commands: [test_targeted]
 - paths:
   - '*.py'
   - tests/*

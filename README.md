@@ -395,3 +395,10 @@ when the provider still reports the exact original head recorded by the task,
 both original and local commits are independently integrated in current main,
 and their complete source trees are identical. The receipt records both heads;
 it preserves the CLOSED/superseded outcome and never fabricates a merged PR.
+
+## Procedura per agenti
+
+1. **Prepara.** Apri `AGENTS.md` e `project-capsule.yaml` nella radice; verifica con `git status --short --branch` e `git rev-parse HEAD` quale sorgente stai leggendo.
+2. **Esegui.** Risolvi repository e ramo canonico nell'allowlist del writer. Usa un piano Git in sola lettura per distinguere disallineamento, lavoro attivo e storico integrato. Per la raccolta richiedi commit esatto, prova di integrazione e ricevuta di preservazione quando prevista. Verifica SHA del remoto, checkout e proprietario dopo l'operazione.
+3. **Valida.** Per una modifica esegui `mv-workflow plan --base origin/<ramo-canonico>` e `mv-workflow check --mapped --base origin/<ramo-canonico>` da quel worktree. Sostituisci `<ramo-canonico>` con il ramo indicato dal progetto. Se il piano segnala un percorso senza verifica, esegui il controllo pertinente definito nella capsula e registra il motivo della scelta. Per una regressione generale usa `mv-workflow check --select test_full`.
+4. **Registra.** Registra SHA, comando, exit code e prova osservata. Usa `PASS_LOCAL` per i controlli riusciti su Fedora. Riporta a parte il riscontro operativo eventualmente richiesto e il punto esatto da cui riprendere in caso di blocco.

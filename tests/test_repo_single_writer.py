@@ -509,6 +509,59 @@ class SingleWriterTests(unittest.TestCase):
                     result["head_sha"],
                     git(["rev-parse", "refs/heads/task/untested"], bare).stdout.strip())
 
+    def test_dirty_canonical_blocks_integration_not_checkpoint_or_resume(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, bare = self.make_repo(root / "git")
+            base = git(["rev-parse", "main"], bare).stdout.strip()
+            with (mock.patch.object(writer, "STATE_ROOT", root / "state"),
+                  mock.patch.object(writer, "WORKTREE_ROOT", root / "worktrees")):
+                payload = writer.start_task(repo, "dirty-finish", "chatgpt-web")
+                task = Path(payload["worktree"])
+                (task / "feature.txt").write_text("feature\n")
+                (repo / "unrelated-local.txt").write_text("preserve\n")
+                result = writer.finish_task(repo, "dirty-finish",
+                                            test_commands=[["git", "diff", "--check"]])
+                self.assertEqual("blocked", result["status"])
+                self.assertEqual("canonical-checkout-dirty", result["integration_reason"])
+                self.assertEqual(base, git(["rev-parse", "main"], bare).stdout.strip())
+                self.assertEqual(result["head_sha"], git(
+                    ["rev-parse", "refs/heads/task/dirty-finish"], bare).stdout.strip())
+                self.assertEqual("feature\n", git(
+                    ["show", "refs/heads/task/dirty-finish:feature.txt"], bare).stdout)
+                self.assertEqual("preserve\n", (repo / "unrelated-local.txt").read_text())
+                self.assertEqual("", git(["status", "--porcelain"], task).stdout)
+                resumed = writer.start_task(repo, "dirty-finish", "chatgpt-web")
+                self.assertEqual(result, resumed)
+                (repo / "unrelated-local.txt").unlink()
+                done = writer.finish_task(repo, "dirty-finish",
+                                          test_commands=[["git", "diff", "--check"]])
+                self.assertEqual("merged", done["status"])
+                self.assertEqual(result["head_sha"], done["merge_sha"])
+
+    def test_independent_task_finishes_without_touching_peer_worktree(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, bare = self.make_repo(root / "git")
+            with (mock.patch.object(writer, "STATE_ROOT", root / "state"),
+                  mock.patch.object(writer, "WORKTREE_ROOT", root / "worktrees")):
+                a = writer.start_task(repo, "independent-a")
+                b = writer.start_task(repo, "independent-b")
+                pa, pb = Path(a["worktree"]), Path(b["worktree"])
+                (pa / "a.txt").write_text("first\n")
+                (pb / "b.txt").write_text("peer\n")
+                status = git(["status", "--porcelain"], pb).stdout
+                first = writer.finish_task(repo, "independent-a",
+                                           test_commands=[["git", "diff", "--check"]])
+                self.assertEqual("merged", first["status"])
+                self.assertEqual("peer\n", (pb / "b.txt").read_text())
+                self.assertEqual(status, git(["status", "--porcelain"], pb).stdout)
+                second = writer.finish_task(repo, "independent-b",
+                                            test_commands=[["git", "diff", "--check"]])
+                self.assertEqual("merged", second["status"])
+                self.assertEqual("first\n", git(["show", "main:a.txt"], bare).stdout)
+                self.assertEqual("peer\n", git(["show", "main:b.txt"], bare).stdout)
+
     def test_failing_local_test_preserves_branch_not_canonical(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

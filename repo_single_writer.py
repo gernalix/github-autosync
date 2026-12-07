@@ -348,7 +348,7 @@ def _start_task_unlocked(repo: Path, task_id: str, actor: str = "agent", *, scop
         existing = json.loads(record_path.read_text(encoding="utf-8"))
         if existing.get("status") == "superseded":
             raise RuntimeError(f"task was retired as superseded: {task_id}")
-        if existing.get("status") in {"active", "queued", "ready"} and Path(existing["worktree"]).exists():
+        if existing.get("status") in {"active", "blocked", "queued", "ready"} and Path(existing["worktree"]).exists():
             if existing.get("status") == "active":
                 existing["heartbeat_at"] = _iso_now()
                 existing["lease_expires_at"] = None
@@ -982,10 +982,6 @@ def _finish_task_unlocked(
         raise RuntimeError("task worktree missing or unrelated")
     if _ok(task, "branch", "--show-current") != branch or _operation_in_progress(task):
         raise RuntimeError("task worktree branch or Git state changed")
-    if _ok(repo, "branch", "--show-current") != canonical or _operation_in_progress(repo):
-        raise RuntimeError("canonical checkout is not on its expected branch")
-    if _ok(repo, "status", "--porcelain", "--untracked-files=all"):
-        raise RuntimeError("canonical checkout has uncommitted work; preserving it")
     if test_commands is not None and (
         not isinstance(test_commands, list)
         or any(not isinstance(cmd, list) or not cmd or
@@ -1006,6 +1002,10 @@ def _finish_task_unlocked(
     # A completed Git merge may still have an unconfirmed local command
     # catalog publication. Never report it as already-integrated by mistake.
     if payload.get("catalog_prepared") and payload.get("candidate_sha"):
+        if _ok(repo, "branch", "--show-current") != canonical or _operation_in_progress(repo):
+            raise RuntimeError("canonical checkout is not on its expected branch")
+        if _ok(repo, "status", "--porcelain", "--untracked-files=all"):
+            raise RuntimeError("canonical checkout has uncommitted work; preserving it")
         candidate = str(payload["candidate_sha"])
         if (_ok(task, "rev-parse", "HEAD") != payload.get("head_sha") or
             _ok(task, "status", "--porcelain", "--untracked-files=all")):
@@ -1056,6 +1056,12 @@ def _finish_task_unlocked(
     remote_task = _ok(task, "ls-remote", "origin", f"refs/heads/{branch}", timeout=45)
     if not remote_task or remote_task.split()[0] != head:
         return blocked("task-remote-checkpoint-mismatch", head_sha=head)
+    # A peer's local work must not prevent a durable checkpoint of this
+    # isolated task. Only integration into the canonical checkout is blocked.
+    if _ok(repo, "branch", "--show-current") != canonical or _operation_in_progress(repo):
+        return blocked("canonical-checkout-unavailable", head_sha=head)
+    if _ok(repo, "status", "--porcelain", "--untracked-files=all"):
+        return blocked("canonical-checkout-dirty", head_sha=head)
     guard()
     fetch = _git(repo, "fetch", "--no-tags", "origin",
                  f"refs/heads/{canonical}:refs/remotes/origin/{canonical}", timeout=180)

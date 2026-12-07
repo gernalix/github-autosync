@@ -76,7 +76,11 @@ repo-task finish --repo ~/projects/PersonalHub --task-id local-change \
 
 Repeat `--test-command` to require several independent validations. The tool
 checkpoints and pushes the task branch first; a missing/failed check returns
-BLOCKED, not a successful merge. A no-change task finishes without empty
+BLOCKED, not a successful merge. If the canonical checkout contains unrelated
+work or has a Git operation in progress, the task checkpoint is still published
+and verified; only integration is blocked. Resume the same task ID after its
+owner has resolved the canonical checkout, without touching peer worktrees.
+A no-change task finishes without empty
 commits or PRs. It uses a Git lock and an exact authorized canonical update,
 followed by a normal push and remote SHA readback.
 

@@ -32,6 +32,7 @@ from repository_policy import (
     is_allowed_repo,
     is_independent_canonical_writer_repo,
     is_local_only_remote,
+    is_inactive_autosync_remote,
     has_separate_writer,
     github_remote_key,
     filter_allowed_repos,
@@ -53,7 +54,6 @@ ROADMAP_REPOSITORY = "gernalix/codex-roadmap"
 MEGAVAULT_REPOSITORY = "gernalix/MegaVault"
 RUNTIME_DEPLOYERS: dict[str, tuple[str, ...]] = {
     "gernalix/workflowy-importer": ("python3", "deploy_runtime.py"),
-    "gernalix/chrome-codex-switcher": ("bash", "install.sh"),
 }
 ROADMAP_PULL_SCRIPT = Path("tools/roadmap_pull.py")
 ROADMAP_FINISH_SCRIPT = Path.home() / "projects" / "codex-roadmap" / "tools" / "roadmap_finish.py"
@@ -292,6 +292,8 @@ def deploy_runtime_if_needed(
     *,
     dry_run: bool,
 ) -> tuple[str, str]:
+    if is_inactive_autosync_remote(f"https://github.com/{repo_key}"):
+        return "not_applicable", ""
     command = RUNTIME_DEPLOYERS.get(repo_key)
     if command is None:
         return "not_applicable", ""
@@ -1699,7 +1701,47 @@ def bootstrap_repo_integrator_runtime() -> None:
         raise AutosyncError("systemd_runtime_bootstrap_failed")
 
 
+def command_audit(args: argparse.Namespace) -> int:
+    import local_drift
+
+    megavault = Path(args.megavault).expanduser()
+    projects = Path(args.projects_dir).expanduser()
+    full_reconcile = bool(getattr(args, "full_reconcile", False))
+    allowlisted = filter_allowed_inventory(megavault_inventory(megavault))
+    entries = {
+        normalize_remote(str(entry["remote_url"])): entry
+        for entry in allowlisted
+        if not is_inactive_autosync_remote(str(entry["remote_url"]))
+        and not has_separate_writer(str(entry["remote_url"]))
+    }
+    # Report allowlisted clones absent from the registry too, without GitHub
+    # discovery, cloning or remote ref refresh.
+    for key in ALLOWED_REPOSITORIES:
+        owner, name = key.split("/", 1)
+        remote = f"https://github.com/{key}"
+        if owner == args.owner and not has_separate_writer(remote) and not is_inactive_autosync_remote(remote):
+            entries.setdefault(normalize_remote(remote), {
+                "slug": name, "worktree": str(projects / name), "remote_url": remote,
+            })
+    results = [
+        {"repo": entry["slug"], **local_drift.inspect_checkout(
+            Path(entry["worktree"]), str(entry["remote_url"]), str(entry.get("branch") or ""))}
+        for _, entry in sorted(entries.items())
+    ]
+    state = "current" if results and all(r["status"] == "current" for r in results) else "attention"
+    print(json.dumps({"mode": "audit", "status": state, "freshness": "cached-local-refs",
+                      "mutation": False, "repositories": results}, sort_keys=True))
+    return 2 if full_reconcile and state != "current" else 0
+
+
 def command_run(args: argparse.Namespace) -> int:
+    from local_drift import audit_requested
+    try:
+        audit = audit_requested(bool(getattr(args, "audit_only", False)))
+    except ValueError as exc:
+        raise AutosyncError("invalid_autosync_mode") from exc
+    if audit:
+        return command_audit(args)
     if not args.dry_run:
         bootstrap_repo_integrator_runtime()
     projects_dir = Path(args.projects_dir).expanduser()
@@ -1729,6 +1771,7 @@ def command_run(args: argparse.Namespace) -> int:
             raw_inventory = [
                 entry for entry in megavault_inventory(megavault)
                 if not is_local_only_remote(str(entry["remote_url"]))
+                and not is_inactive_autosync_remote(str(entry["remote_url"]))
             ]
             inventory = raw_inventory if full_reconcile else filter_allowed_inventory(raw_inventory)
             try:
@@ -1763,6 +1806,8 @@ def command_run(args: argparse.Namespace) -> int:
             repos = [
                 {**repo, "owner": args.owner} for repo in selected
                 if not is_local_only_remote(repo["url"])
+                and not is_inactive_autosync_remote(repo["url"])
+                and not is_inactive_autosync_remote(f"https://github.com/{args.owner}/{repo['name']}")
             ]
             inventory_by_remote: dict[str, dict[str, Any]] = {}
             for entry in inventory:
@@ -2159,6 +2204,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
     run_p = sub.add_parser("run")
     run_p.set_defaults(func=command_run, full_reconcile=False, auto_commit_dirty=True)
+    audit_p = sub.add_parser("audit", help="Report local drift against cached refs without network or mutation.")
+    audit_p.set_defaults(func=command_run, full_reconcile=False, auto_commit_dirty=False, audit_only=True)
     reconcile_p = sub.add_parser(
         "reconcile-all",
         help="Force a network reconcile of every managed repo and checkpoint generic dirty worktrees.",

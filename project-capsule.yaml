@@ -9,11 +9,11 @@ scope:
   boundaries:
   - MegaVault owns project and repository identity and registry facts.
   - Project Git/GitHub owns backlog; local task-state exists only during execution.
-  - This repository does not manage repositories outside ALLOWED_REPOSITORIES.
+  - Periodic mutation is allowlisted; explicit manual reconciliation has a broader scope but never includes inactive sources.
 repository:
   canonical_workdir: /home/daniele/projects/github-autosync
   branch_policy: main is canonical and protected; make changes in isolated task/*
-    worktrees and integrate through repo-integrator.
+    worktrees and integrate locally with repo-task finish.
 architecture:
   summary: >-
     github_autosync.py orchestrates allowlisted synchronization through autosync_core.py.
@@ -163,9 +163,9 @@ commands:
       cwd: .
 safety:
   invariants:
-  - Only repositories in ALLOWED_REPOSITORIES are synchronized by the service.
-  - Canonical branches remain protected; repo-integrator serializes final repository
-    integration.
+  - Only allowlisted repositories are periodically synchronized; inactive sources are excluded in both mutation modes.
+  - Canonical branches remain protected; repo-task finish validates and serializes local integration.
+  - Opt-in audit reads cached local Git evidence without network, repair, deployment or writeback.
   - C3 is a frozen archive; no active Git operation depends on its runtime.
   - Git recovery preserves dirty or divergent user work.
   - Queued follow-ups preserve the published ancestry and exact open PR ownership,
@@ -196,13 +196,16 @@ references:
   c2: Historical-only schema name; no C2/C3 dispatch or lifecycle writes.
   megavault: /home/daniele/MegaVault/megavault.sqlite
 freshness:
-  reviewed_commit: c5ddcabd617d233f6be673b370390811ce3d6328
+  reviewed_commit: d4c4f49416eadc2a31a215bac3ae935b440b1e21
   watch_paths:
   - github_credentials.py
   - private_bootstrap.py
   - README.md
   - github_autosync.py
   - autosync_core.py
+  - local_drift.py
+  - repository_policy.py
+  - docs/AUDIT_MODE.md
   - repo_single_writer.py
   - retired_git_sources.py
   - repo_integrator.py
@@ -230,7 +233,8 @@ change_verification:
 - paths:
   - '*.py'
   - tests/*
-  - systemd/*
+  - systemd/**
+  - docs/**
   - project-capsule.yaml
   - AGENTS.md
   commands:

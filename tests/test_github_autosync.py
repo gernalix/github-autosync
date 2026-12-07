@@ -386,7 +386,7 @@ class AutosyncTests(unittest.TestCase):
 
     def test_runtime_deploy_contract_covers_managed_local_runtimes(self) -> None:
         self.assertIn("gernalix/workflowy-importer", autosync.ALLOWED_REPOSITORIES)
-        self.assertIn("gernalix/chrome-codex-switcher", autosync.ALLOWED_REPOSITORIES)
+        self.assertNotIn("gernalix/chrome-codex-switcher", autosync.ALLOWED_REPOSITORIES)
         self.assertNotIn("gernalix/PersonalHub", autosync.ALLOWED_REPOSITORIES)
         self.assertIn("gernalix/oracle-uptime-kuma", autosync.ALLOWED_REPOSITORIES)
         self.assertIn("gernalix/workflowy-import", autosync.ALLOWED_REPOSITORIES)
@@ -394,10 +394,7 @@ class AutosyncTests(unittest.TestCase):
             ("python3", "deploy_runtime.py"),
             autosync.RUNTIME_DEPLOYERS["gernalix/workflowy-importer"],
         )
-        self.assertEqual(
-            ("bash", "install.sh"),
-            autosync.RUNTIME_DEPLOYERS["gernalix/chrome-codex-switcher"],
-        )
+        self.assertNotIn("gernalix/chrome-codex-switcher", autosync.RUNTIME_DEPLOYERS)
         self.assertNotIn("gernalix/PersonalHub", autosync.RUNTIME_DEPLOYERS)
         with mock.patch.object(autosync, "run", side_effect=AssertionError("retired deployment executed")):
             self.assertEqual(("not_applicable", ""), autosync.deploy_runtime_if_needed(
@@ -406,7 +403,7 @@ class AutosyncTests(unittest.TestCase):
     def test_runtime_deploy_runs_once_per_checked_out_head(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             worktree = Path(tmp)
-            (worktree / "install.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+            (worktree / "deploy_runtime.py").write_text("#!/bin/sh\n", encoding="utf-8")
             state: dict[str, str] = {}
             calls: list[tuple[str, ...]] = []
 
@@ -414,19 +411,19 @@ class AutosyncTests(unittest.TestCase):
                 calls.append(tuple(cmd))
                 if cmd[:3] == ["git", "rev-parse", "--verify"]:
                     return ok("abc123\n")
-                if cmd == ["bash", "install.sh"]:
+                if cmd == ["python3", "deploy_runtime.py"]:
                     return ok()
                 raise AssertionError(cmd)
 
             with mock.patch.object(autosync, "run", side_effect=fake_run):
                 first = autosync.deploy_runtime_if_needed(
-                    "gernalix/chrome-codex-switcher",
+                    "gernalix/workflowy-importer",
                     worktree,
                     state,
                     dry_run=False,
                 )
                 second = autosync.deploy_runtime_if_needed(
-                    "gernalix/chrome-codex-switcher",
+                    "gernalix/workflowy-importer",
                     worktree,
                     state,
                     dry_run=False,
@@ -434,8 +431,8 @@ class AutosyncTests(unittest.TestCase):
 
             self.assertEqual(("deployed", "abc123"), first)
             self.assertEqual(("up_to_date", "abc123"), second)
-            self.assertEqual("abc123", state["gernalix/chrome-codex-switcher"])
-            self.assertEqual(1, calls.count(("bash", "install.sh")))
+            self.assertEqual("abc123", state["gernalix/workflowy-importer"])
+            self.assertEqual(1, calls.count(("python3", "deploy_runtime.py")))
 
     def test_runtime_deploy_failure_is_retryable(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -616,7 +613,7 @@ class AutosyncTests(unittest.TestCase):
             issues, _ = autosync.audit_worktree(entry, auto_push=False, report_behind=True)
             self.assertEqual("no_upstream", issues[0]["kind"])
 
-    def test_roadmap_is_reconciled_even_when_remote_fingerprint_is_unchanged(self) -> None:
+    def test_inactive_roadmap_is_not_reconciled_even_if_previously_managed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             projects = root / "projects"
@@ -635,20 +632,19 @@ class AutosyncTests(unittest.TestCase):
                 mock.patch.object(autosync, "register_in_megavault", return_value={"validation": "not_needed", "deferred": 0}),
             ):
                 self.assertEqual(0, autosync.command_run(args))
-            sync.assert_called_once()
-            self.assertEqual("codex-roadmap", sync.call_args.args[0]["name"])
+            sync.assert_not_called()
 
     def test_only_changed_repo_is_updated(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             projects = root / "projects"
             projects.mkdir()
-            for name in ("codex-roadmap", "github-autosync"):
+            for name in ("fedora-system-monitor", "github-autosync"):
                 (projects / name).mkdir()
             state = root / "state"
-            one_old = {"name": "codex-roadmap", "url": "https://github.com/gernalix/codex-roadmap", "default_branch": "main", "pushed_at": "A", "archived": "0"}
+            one_old = {"name": "fedora-system-monitor", "url": "https://github.com/gernalix/fedora-system-monitor", "default_branch": "main", "pushed_at": "A", "archived": "0"}
             two = {"name": "github-autosync", "url": "https://github.com/gernalix/github-autosync", "default_branch": "main", "pushed_at": "A", "archived": "0"}
-            autosync.save_repo_state(state, {"codex-roadmap": autosync.repo_fingerprint(one_old), "github-autosync": autosync.repo_fingerprint(two)})
+            autosync.save_repo_state(state, {"fedora-system-monitor": autosync.repo_fingerprint(one_old), "github-autosync": autosync.repo_fingerprint(two)})
             one_new = {**one_old, "pushed_at": "B"}
             args = autosync.build_parser().parse_args(["--projects-dir", str(projects), "--state-dir", str(state), "--megavault", str(root / "mv"), "--no-telegram", "--no-data-mirror", "run"])
             with (
@@ -661,7 +657,7 @@ class AutosyncTests(unittest.TestCase):
             ):
                 self.assertEqual(0, autosync.command_run(args))
                 self.assertEqual(1, sync.call_count)
-                self.assertEqual("codex-roadmap", sync.call_args.args[0]["name"])
+                self.assertEqual("fedora-system-monitor", sync.call_args.args[0]["name"])
 
     def test_independent_writer_repo_is_not_reconciled_by_generic_autosync(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -802,9 +798,9 @@ class AutosyncTests(unittest.TestCase):
             root = Path(tmp)
             worktree = root / "canonical"
             worktree.mkdir()
-            remote = "https://github.com/gernalix/codex-roadmap"
-            inventory = {"project_id": 42, "slug": "codex-roadmap", "worktree": str(worktree), "remote_url": remote, "branch": "main"}
-            repo = {"name": "codex-roadmap", "url": remote, "default_branch": "main", "pushed_at": "A", "archived": "0"}
+            remote = "https://github.com/gernalix/fedora-system-monitor"
+            inventory = {"project_id": 42, "slug": "fedora-system-monitor", "worktree": str(worktree), "remote_url": remote, "branch": "main"}
+            repo = {"name": "fedora-system-monitor", "url": remote, "default_branch": "main", "pushed_at": "A", "archived": "0"}
             args = autosync.build_parser().parse_args(["--projects-dir", str(root / "projects"), "--state-dir", str(root / "state"), "--megavault", str(root / "mv"), "--no-telegram", "--no-data-mirror", "run"])
             with (
                 mock.patch.object(autosync, "megavault_inventory", return_value=[inventory]),
@@ -822,14 +818,14 @@ class AutosyncTests(unittest.TestCase):
     def test_unchanged_fingerprint_uses_canonical_worktree_before_skip(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            duplicate = root / "projects" / "codex-roadmap"
+            duplicate = root / "projects" / "fedora-system-monitor"
             duplicate.mkdir(parents=True)
             canonical = root / "canonical"
-            remote = "https://github.com/gernalix/codex-roadmap"
-            inventory = {"project_id": 42, "slug": "codex-roadmap", "worktree": str(canonical), "remote_url": remote, "branch": "main"}
-            repo = {"name": "codex-roadmap", "url": remote, "default_branch": "main", "pushed_at": "A", "archived": "0"}
+            remote = "https://github.com/gernalix/fedora-system-monitor"
+            inventory = {"project_id": 42, "slug": "fedora-system-monitor", "worktree": str(canonical), "remote_url": remote, "branch": "main"}
+            repo = {"name": "fedora-system-monitor", "url": remote, "default_branch": "main", "pushed_at": "A", "archived": "0"}
             state = root / "state"
-            autosync.save_repo_state(state, {"codex-roadmap": autosync.repo_fingerprint(repo)})
+            autosync.save_repo_state(state, {"fedora-system-monitor": autosync.repo_fingerprint(repo)})
             args = autosync.build_parser().parse_args(["--projects-dir", str(root / "projects"), "--state-dir", str(state), "--megavault", str(root / "mv"), "--no-telegram", "--no-data-mirror", "run"])
             with (
                 mock.patch.object(autosync, "megavault_inventory", return_value=[inventory]),

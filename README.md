@@ -2,17 +2,24 @@
 
 Dedicated Fedora-side synchronizer for a fixed allowlist of repositories owned by `gernalix`.
 
+## Start here
+
+- [Read-only drift and watchdog audit](docs/AUDIT_MODE.md) for a check that
+  cannot sync or repair. The optional timer cutover has not been applied.
+- [Finish your own task](#parallel-chatgptcodex-work) for isolated worktrees,
+  local tests and deliberate finalization.
+- [Manual reconcile](#one-command-global-reconcile) only for authorized
+  broad reconciliation.
+
 ## Managed repositories
 
 The service manages **only** these repositories:
 
-- `gernalix/codex-roadmap`
 - `gernalix/vm_oracle`
 - `gernalix/MegaVault`
 - `gernalix/fedora-system-monitor`
 - `gernalix/github-autosync`
 - `gernalix/workflowy-importer`
-- `gernalix/chrome-codex-switcher`
 - `gernalix/codex-usage-monitor`
 - `gernalix/fedora-t7-backup`
 - `gernalix/amici_fb`
@@ -20,7 +27,7 @@ The service manages **only** these repositories:
 - `gernalix/oracle-uptime-kuma`
 - `gernalix/workflowy-import`
 
-All other current or future GitHub repositories are ignored completely until explicitly added to `ALLOWED_REPOSITORIES`. They are not cloned, fetched, pulled, pushed, audited, registered in MegaVault, or persisted in repo state.
+The periodic mutation allowlist is separate from broader manual discovery. The [inactive-source exclusions](docs/AUDIT_MODE.md) apply even to manual reconcile and existing local checkouts.
 
 ## One-command global reconcile
 
@@ -37,7 +44,7 @@ Then reconcile everything relevant with one command:
 github-reconcile
 ```
 
-This forces a fresh network reconciliation instead of relying on the normal fingerprint fast path. It covers every non-archived GitHub repository already represented by an active MegaVault worktree, already present under `~/projects/<repo>`, or included in the normal autosync allowlist.
+This forces a fresh network reconciliation instead of relying on the normal fingerprint fast path. It covers every non-archived GitHub repository already represented by an active MegaVault worktree, already present under `~/projects/<repo>`, or included in the normal autosync allowlist. Exact inactive-source exclusions and separate-writer rules still apply.
 
 Canonical branches are protected by one local writer per repository.
 Each task works in a separate Git worktree and publishes its task branch as a
@@ -121,7 +128,7 @@ Repositories that have a local runtime may opt into a narrow, explicit post-sync
 Current deploy contracts:
 
 - `gernalix/workflowy-importer` → `python3 deploy_runtime.py`; personal Workflowy bridge only. No roadmap sync or C3 control units are installed or started.
-- `gernalix/chrome-codex-switcher` → `bash install.sh`; this refreshes the installed host/extension files and restarts the local switcher service.
+- Chrome Codex Switcher deployment is retired; autosync no longer invokes its installer.
 - PersonalHub consolidation deployment is retired. Synchronization must not reinstall or launch its former watcher; Android delivery remains an explicit project operation.
 
 A deploy failure is surfaced as `runtime_deploy_failed` and does not advance the deploy-state SHA. The ordinary repository fingerprint may still advance because Git synchronization itself succeeded; the next timer run therefore retries only the deployment step.
@@ -140,7 +147,7 @@ If a managed repository's fingerprint changed, that repository enters the networ
 
 An unchanged, clean, synchronized checkout is counted as `audited_unchanged` and then `skipped_unchanged`: it avoids `git fetch`/pull while remaining visible to the local safety audit.
 
-`codex-roadmap` is the deliberate exception. Its local checkout is reconciled every timer run through `tools/roadmap_pull.py --bootstrap-guard`, never through a generic `git pull`. That helper owns the roadmap-specific invariants: it restores generated-view dirt when safe, recovers the interrupted fast-forward shape left by a rejected unguarded pull, preserves running prompts, verifies the canonical SQLite/rendered views, and refreshes the installed guard. Local commits that touch canonical roadmap state are not auto-pushed; they are surfaced as a real blocker.
+`codex-roadmap` is now excluded from generic reconcile. Its historical guarded recovery code remains source only; it is not periodic maintenance.
 
 ## Git safety policy
 
@@ -151,10 +158,9 @@ For a managed repository selected as remotely changed:
 - **clean + ahead only**: normal `git push`, never `--force`; if that push loses a remote race, fetch once, inspect the new relation, and perform at most one evidence-based recovery attempt;
 - **clean + push-race divergence**: rebase onto the freshly fetched upstream and retry once; on any rebase conflict, abort the rebase and defer instead of guessing;
 - **clean + synced**: no mutation;
-- **`codex-roadmap`**: route through its guarded reconciler; generated-state dirt and interrupted guarded fast-forwards are mechanical recovery cases, while local canonical commits or semantic conflicts remain blocked;
 - **dirty non-roadmap**, **pre-existing divergence**, **detached**, **no upstream**, **wrong origin**, or failed relation check: no destructive recovery; report it as deferred/error as appropriate.
 
-When a branch has no upstream, normal execution fetches that repository once, checks for `origin/<local-branch>`, configures the matching upstream when available, and reuses that fetch instead of immediately fetching again. During `--dry-run`, the service does not fetch or mutate refs merely to repair a missing upstream; it uses `git ls-remote` when it needs to verify that the matching remote branch exists.
+When a branch has no upstream, normal execution fetches that repository once, checks for `origin/<local-branch>`, configures the matching upstream when available, and reuses that fetch instead of immediately fetching again. The old `--dry-run` can still contact GitHub; its fallback worktree inspection may repair a missing upstream. Use [audit mode](docs/AUDIT_MODE.md) for a non-mutating check.
 
 For an unchanged remote fingerprint, the lightweight audit does not fetch every repository. It may safely push a clean ahead-only checkout against the already-known upstream ref; Git still rejects a non-fast-forward remote race.
 
@@ -231,13 +237,13 @@ The one-minute calendar timer has `Persistent=true`; systemd coalesces ticks whi
 the oneshot service is already running. A process lock also excludes manual runs.
 The timer deliberately executes the lightweight fingerprint/audit `run` path, not
 the forced `reconcile-all` path, so routine heartbeats do not require a full network
-reconciliation of every repository.. The Fedora System Monitor now owns the Uptime Kuma heartbeat for this timer.
+reconciliation of every repository. The Fedora System Monitor now owns the Uptime Kuma heartbeat for this timer.
 Autosync does not send its own Kuma heartbeat or require a Push URL. Inspect the
 Monitor's separate result/freshness evidence for delivery and service health; a
 source check or completed repository reconciliation is not proof of a delivered
 heartbeat. Repository findings remain visible in the synchronizer's own structured
 result rather than being reported as a second health transport.
-The Fedora bootstrap also compares the installed user units with the repository copies;
+In ordinary mutation mode, the Fedora bootstrap also compares the installed user units with the repository copies;
 after a canonical checkout advances, the next reconcile repairs stale unit files and
 reloads systemd automatically. An independent `github-autosync-watchdog.timer` runs every
 five minutes outside the primary reconcile service: it can safely fast-forward a clean
@@ -245,7 +251,7 @@ five minutes outside the primary reconcile service: it can safely fast-forward a
 re-enable the primary timers, and kick one non-blocking reconcile. It refuses dirty,
 wrong-branch, or non-fast-forward checkouts instead of resetting user work. This separates
 recovery from the component being recovered, so a stopped primary timer cannot indefinitely
-prevent its own fix from being deployed.
+prevent its own fix from being deployed. In opt-in audit mode, both services report only; see [cutover and restore](docs/AUDIT_MODE.md#optional-cutover-of-both-timers).
 
 `github-reconcile` remains the manual forced `reconcile-all` command. It prints a
 short Italian summary. `--json` emits the full machine-readable result; an unresolved
@@ -257,7 +263,8 @@ The canonical checkout is never a worker workspace. Agent changes belong in `rep
 
 ```bash
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -v
-python3 github_autosync.py --dry-run run
+python3 github_autosync.py audit
+python3 runtime_watchdog.py --audit-only
 systemctl --user status github-autosync.timer --no-pager
 systemctl --user list-timers github-autosync.timer --all --no-pager
 ```

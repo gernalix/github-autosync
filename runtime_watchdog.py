@@ -9,6 +9,8 @@ from pathlib import Path
 import subprocess
 from typing import Any
 
+import local_drift
+
 REPO = Path.home() / "projects" / "github-autosync"
 STATE_DIR = Path.home() / ".local" / "state" / "codex-github-autosync"
 CANONICAL_BRANCH = "main"
@@ -158,12 +160,39 @@ def repair() -> dict[str, Any]:
     }
 
 
+def audit() -> dict[str, Any]:
+    checkout = local_drift.inspect_checkout(
+        REPO, "https://github.com/gernalix/github-autosync", CANONICAL_BRANCH,
+    )
+    timer = {}
+    for key, command in (("enabled", "is-enabled"), ("active", "is-active")):
+        try:
+            result = run(["systemctl", "--user", command, "github-autosync.timer"], timeout=30)
+        except (OSError, subprocess.TimeoutExpired):
+            timer[key] = "unknown"
+            continue
+        state = result.stdout.strip()
+        timer[key] = state if state in {"enabled", "enabled-runtime", "disabled",
+                                        "masked", "active", "inactive", "failed"} else "unknown"
+    current = (checkout["status"] == "current" and timer.get("enabled") in
+               {"enabled", "enabled-runtime"} and timer.get("active") == "active")
+    return {"mode": "audit", "status": "current" if current else "attention",
+            "checkout": checkout, "timer": timer, "freshness": "cached-local-refs", "mutation": False}
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Repair github-autosync user runtime independently of the main timer.")
-    parser.add_argument("--repair", action="store_true")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--repair", action="store_true")
+    mode.add_argument("--audit-only", action="store_true")
     args = parser.parse_args(argv)
-    if not args.repair:
-        parser.error("--repair is required")
+    try:
+        audit_only = local_drift.audit_requested(args.audit_only)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if audit_only:
+        print(json.dumps(audit(), sort_keys=True))
+        return 0
     try:
         with WatchdogLock(STATE_DIR / "runtime-watchdog.lock"):
             result = repair()

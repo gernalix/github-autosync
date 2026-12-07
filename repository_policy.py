@@ -19,13 +19,11 @@ LOCAL_ONLY_REMOTE = "https://github.com/gernalix/personalhub"
 
 ALLOWED_REPOSITORIES = frozenset(
     {
-        "gernalix/codex-roadmap",
         "gernalix/vm_oracle",
         "gernalix/MegaVault",
         "gernalix/fedora-system-monitor",
         "gernalix/github-autosync",
         "gernalix/workflowy-importer",
-        "gernalix/chrome-codex-switcher",
         "gernalix/codex-usage-monitor",
         "gernalix/fedora-t7-backup",
         "gernalix/amici_fb",
@@ -34,6 +32,20 @@ ALLOWED_REPOSITORIES = frozenset(
         "gernalix/workflowy-import",
     }
 )
+
+
+# Registry slug chatgpt-rdc-supervisor (R0106) uses chatgpt-browser-support-clean.
+# Exact GitHub owner/repository identities, not slugs, substrings or local paths.
+INACTIVE_AUTOSYNC_REMOTES = frozenset({
+    "https://github.com/gernalix/chrome-codex-switcher",
+    "https://github.com/gernalix/codex-roadmap",
+    "https://github.com/gernalix/datasette5",
+    "https://github.com/gernalix/chatgpt-browser-support-clean",
+})
+
+
+def is_inactive_autosync_remote(url: str) -> bool:
+    return normalize_remote(url) in INACTIVE_AUTOSYNC_REMOTES
 
 
 def allowed_repo_key(owner: str, name: str) -> str:
@@ -101,4 +113,6 @@ def normalize_remote(url: str) -> str:
     text = url.strip()
     if text.startswith("git@github.com:"):
         text = "https://github.com/" + text.removeprefix("git@github.com:")
-    return text.removesuffix(".git").rstrip("/").lower()
+    elif text.startswith("ssh://git@github.com/"):
+        text = "https://github.com/" + text.removeprefix("ssh://git@github.com/")
+    return text.rstrip("/").lower().removesuffix(".git")

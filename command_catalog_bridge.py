@@ -94,43 +94,79 @@ def prepare(
     }
 
 
+def _canonical_tip(worktree: Path, repo: str) -> str | None:
+    import repo_single_writer as writer
+
+    try:
+        if not repo or writer._repo_slug(worktree).lower() != repo.lower():
+            return None
+        ref = "refs/heads/" + writer._canonical_branch(worktree)
+        fields = writer._ok(worktree, "ls-remote", "--exit-code", "origin", ref).split()
+        if len(fields) == 2 and fields[1] == ref and re.fullmatch(r"[0-9a-f]{40}", fields[0]):
+            return fields[0]
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        pass
+    return None
+
+
 def current_canonical_readback(prepared: dict[str, Any], cli: Path) -> dict[str, Any] | None:
-    """An older applied event may have been superseded by a later canonical manifest."""
+    """Verify the registry against a newer canonical manifest without ingestion."""
     import tempfile
     import repo_single_writer as writer
+
     repo = str(prepared.get("repo") or "")
     merged = str(prepared.get("merge_sha") or "")
     worktree = Path(str(prepared.get("worktree") or ""))
-    if not repo or not re.fullmatch(r"[0-9a-f]{40}", merged):
+    if not re.fullmatch(r"[0-9a-f]{40}", merged):
         return None
     try:
-        if writer._repo_slug(worktree).lower() != repo.lower():
+        tip = _canonical_tip(worktree, repo)
+        if not tip or tip == merged or writer._git(worktree, "merge-base", "--is-ancestor", merged, tip).returncode:
             return None
-        branch = writer._canonical_branch(worktree)
-        def remote_tip():
-            return writer._ok(worktree,"ls-remote","origin","refs/heads/"+branch).split()[0]
-        tip = remote_tip()
-        if tip == merged or writer._git(worktree,"merge-base","--is-ancestor",merged,tip).returncode:
+        raw = writer._ok(worktree, "show", f"{tip}:{MANIFEST}")
+        current = json.loads(raw)
+        if not isinstance(current, dict) or current.get("project_id") != prepared.get("project_id"):
             return None
-        raw = writer._ok(worktree,"show",tip+":"+str(MANIFEST))
-        if json.loads(raw).get("project_id") != prepared.get("project_id"):
-            return None
+        previous = json.loads(writer._ok(worktree, "show", f"{merged}:{MANIFEST}"))
         with tempfile.TemporaryDirectory(prefix="catalog-readback-") as temp:
-            manifest = Path(temp)/"commands-v1.json"
-            manifest.write_text(raw,encoding="utf-8")
-            result = _run(cli,worktree,"reconcile","--manifest",str(manifest))
-        if result.returncode or remote_tip() != tip:
+            manifest = Path(temp) / "commands-v1.json"
+            manifest.write_text(raw, encoding="utf-8")
+            result = _run(cli, worktree, "reconcile", "--manifest", str(manifest))
+        if result.returncode or _canonical_tip(worktree, repo) != tip:
             return None
         readback = json.loads(result.stdout)
-        if readback.get("status") != "PASS" or readback.get("project_id") != prepared.get("project_id"):
+        if (not isinstance(readback, dict) or readback.get("status") != "PASS"
+                or readback.get("project_id") != prepared.get("project_id")):
             return None
-        return {"canonical_sha":tip,"readback":readback}
-    except (OSError,ValueError,RuntimeError,KeyError,IndexError,subprocess.SubprocessError):
+        return {"canonical_sha": tip, "readback": readback, "same_manifest": previous == current}
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
         return None
+
+
+def _recover_superseded(prepared: dict[str, Any], cli: Path, reason: str) -> dict[str, Any]:
+    outbox = prepared["outbox"]
+    pending = {"status": "pending", "reason": reason, "outbox": outbox}
+    current = current_canonical_readback(prepared, cli)
+    if current is None:
+        return pending
+    tip = current["canonical_sha"]
+    version = {"status": "superseded"}
+    if current["same_manifest"]:
+        latest = _run_version(cli, Path(prepared["worktree"]), prepared["project_id"], tip)
+        if latest.returncode:
+            return {**pending, "reason": "version-registration-failed"}
+        try:
+            version = json.loads(latest.stdout)
+        except json.JSONDecodeError:
+            return {**pending, "reason": "version-registration-failed"}
+        if not isinstance(version, dict):
+            return {**pending, "reason": "version-registration-failed"}
+    return {"status": "pass", "outbox": outbox, "superseded_by": tip,
+            "readback": current["readback"], "version": version}
 
 
 def publish(prepared: dict[str, Any], *, cli: Path = DEFAULT_MEGAVAULT) -> dict[str, Any]:
-    """Ingest and read back only after the owner commit has been merged."""
+    """Ingest only for the current canonical SHA and verify any successor before recovery."""
     if prepared.get("status") == "not-applicable":
         return {"status": "not-applicable"}
     if prepared.get("status") != "ready":
@@ -139,45 +175,29 @@ def publish(prepared: dict[str, Any], *, cli: Path = DEFAULT_MEGAVAULT) -> dict[
     outbox = Path(str(prepared["outbox"]))
     if not (worktree / MANIFEST).is_file():
         return {"status": "pending", "reason": "worktree-manifest-unavailable"}
+    merge_sha = str(prepared.get("merge_sha") or "")
+    project_id = prepared.get("project_id")
+    if not re.fullmatch(r"[0-9a-f]{40}", merge_sha) or not isinstance(project_id, int):
+        return {"status": "pending", "reason": "version-evidence-incomplete", "outbox": str(outbox)}
+    tip = _canonical_tip(worktree, str(prepared.get("repo") or ""))
+    if tip is None:
+        return {"status": "pending", "reason": "canonical-ref-unverified", "outbox": str(outbox)}
+    if tip != merge_sha:
+        return _recover_superseded(prepared, cli, "canonical-catalog-unverified")
     if prepared.get("events"):
         ingest = _run(cli, worktree, "ingest", "--outbox", str(outbox))
         if ingest.returncode:
             return {"status": "pending", "reason": "event-ingest-failed", "outbox": str(outbox)}
     reconcile = _run(cli, worktree, "reconcile", "--manifest", str(MANIFEST))
     if reconcile.returncode:
-        current = current_canonical_readback(prepared,cli)
-        if current is not None:
-            # Never replay an old definition or register an older live version.
-            # Its immutable events were ingested above; current authority is
-            # separately verified against the newer canonical manifest.
-            return {"status":"pass","outbox":str(outbox),"superseded_by":current["canonical_sha"],
-                    "readback":current["readback"],"version":{"status":"superseded"}}
-        return {"status": "pending", "reason": "manifest-readback-failed", "outbox": str(outbox)}
+        return _recover_superseded(prepared, cli, "manifest-readback-failed")
     try:
         receipt = json.loads(reconcile.stdout)
     except json.JSONDecodeError:
         receipt = {"status": "PASS"}
-    merge_sha = str(prepared.get("merge_sha") or "")
-    project_id = prepared.get("project_id")
-    if not re.fullmatch(r"[0-9a-f]{40}", merge_sha) or not isinstance(project_id, int):
-        return {"status": "pending", "reason": "version-evidence-incomplete", "outbox": str(outbox)}
     version = _run_version(cli, worktree, project_id, merge_sha)
     if version.returncode:
-        # A merged task may be recovered after main advanced while its command
-        # manifest stayed identical. Register only the proven current revision;
-        # an older successful manifest readback cannot authorize an old version.
-        current = current_canonical_readback(prepared, cli)
-        if current is not None:
-            latest = _run_version(cli, worktree, project_id, current['canonical_sha'])
-            if latest.returncode == 0:
-                try:
-                    latest_receipt = json.loads(latest.stdout)
-                except json.JSONDecodeError:
-                    latest_receipt = None
-                if isinstance(latest_receipt, dict):
-                    return {'status':'pass','outbox':str(outbox),'superseded_by':current['canonical_sha'],
-                            'readback':current['readback'],'version':latest_receipt}
-        return {"status": "pending", "reason": "version-registration-failed", "outbox": str(outbox)}
+        return _recover_superseded(prepared, cli, "version-registration-failed")
     try:
         version_receipt = json.loads(version.stdout)
     except json.JSONDecodeError:

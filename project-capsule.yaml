@@ -18,9 +18,11 @@ architecture:
   summary: >-
     github_autosync.py orchestrates allowlisted synchronization through autosync_core.py.
     repo_single_writer.py creates isolated task branches, publishes durable Git checkpoints
-    and integrates locally on Fedora after validating the exact candidate. activity_journal.py
-    owns append-only event normalization and cursor persistence. repo_integrator.py retains
-    historical PR support; its timer is retired.
+    and integrates locally on Fedora after validating the exact candidate.
+    activity_journal.py owns append-only event normalization and cursor persistence.
+    repo_integrator.py retains historical PR support; its timer is retired. Audit mode
+    observes eligible repositories without synchronizing them. A busy canonical checkout can
+    defer integration while the task checkpoint remains available.
   entrypoints:
   - github_autosync.py
   - repo_single_writer.py
@@ -196,7 +198,7 @@ references:
   c2: Historical-only schema name; no C2/C3 dispatch or lifecycle writes.
   megavault: /home/daniele/MegaVault/megavault.sqlite
 freshness:
-  reviewed_commit: d4c4f49416eadc2a31a215bac3ae935b440b1e21
+  reviewed_commit: 00f021cf269c3e3214d58e25587503046ea6a286
   watch_paths:
   - github_credentials.py
   - private_bootstrap.py

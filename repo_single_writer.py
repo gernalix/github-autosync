@@ -867,7 +867,13 @@ def cleanup_terminal_task(repo_slug: str, branch: str, *, expected_head: str, ca
             preserve_integrated_ref(payload,expected_head,'refs/remotes/origin/'+payload['canonical_branch'],
                                     preservation_chat_id,scope_guard=scope_guard)
         if scope_guard is not None: scope_guard(repo, repo_slug)
-        result=collect_record(payload, scope_guard=scope_guard)
+        # Only a scoped, explicitly reviewed terminal cleanup can collect the
+        # refs of a checkout archived outside our own worktree root.
+        reviewed_main = None
+        if (scope_guard is not None and preservation_chat_id and tip.returncode == 0
+                and expected_head == payload.get('integrated_head')):
+            reviewed_main = canonical_sha
+        result = collect_record(payload, scope_guard=scope_guard, reviewed_main=reviewed_main)
         payload['cleanup']=sorted(set(payload.get('cleanup',[]))|set(result['removed']))
         if scope_guard is not None: scope_guard(repo, repo_slug)
         _atomic_json(record,payload)

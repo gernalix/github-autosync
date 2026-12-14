@@ -351,6 +351,15 @@ integrated independently. The remote must still match the task's original
 integrated receipt and be an ancestor of current main; any unexpected remote
 tip remains blocked. This never changes a task's terminal disposition.
 
+For a merged Codex Desktop checkout previously archived from
+`~/.codex/worktrees/<session>/<repo>`, scoped terminal cleanup with a chat UUID
+can collect only its task refs. The task must prove a local fast-forward to
+`main` at the exact recorded tip. The original directory, review, receipt and
+verified bundle must still be in private preservation. A ref-only bundle is
+insufficient. The owner rechecks the live canonical tip, branch, worktree
+registrations and absence of the original path before each deletion. It never
+removes a Desktop checkout. Periodic collection cannot use this path.
+
 The Python single-writer APIs used by MegaVault purification accept an optional
 `scope_guard` callback on task start/finish, terminal cleanup and reviewed
 worktree archival. They invoke it inside the existing repository lock before

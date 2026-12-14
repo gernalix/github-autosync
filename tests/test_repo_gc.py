@@ -513,6 +513,182 @@ class ReviewedArchiveTests(unittest.TestCase):
                 (Path(receipt['preservation'])/'commits.bundle').unlink()
                 self.assertFalse(gc.preserved_integrated_history(payload,tip,'origin/main'))
 
+    def archived_codex_task(self, *, archive=True, outside=False):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(writer, 'STATE_ROOT', root / 'state'))
+        self.enterContext(patch.object(writer, 'WORKTREE_ROOT', root / 'worktrees'))
+        self.enterContext(patch.object(Path, 'home', return_value=root))
+        repo, remote, tree, task = self.fixture(root)
+        parent = root / ('other' if outside else '.codex/worktrees') / 'session'
+        parent.mkdir(parents=True)
+        checkout = parent / repo.name
+        writer._ok(repo, 'worktree', 'move', str(tree), str(checkout))
+        tip = task['integrated_head']
+        task.update(worktree=str(checkout), actor='codex-desktop:fixture',
+                    head_sha=tip, integration_state='merged', integration='local-fast-forward')
+        writer._atomic_json(writer._task_record(repo, task['task_id']), task)
+        if archive:
+            review = self.review(root, repo, checkout, task)
+            receipt = gc.archive_reviewed_worktree(repo, review, allow_integrated_history=True)
+            saved = Path(receipt['preservation'])
+        else:
+            writer._ok(repo, 'worktree', 'remove', str(checkout))
+            saved = None
+        self.assertFalse(checkout.exists())
+        return repo, remote, task, saved
+
+    def collect_codex_task(self, task, **overrides):
+        args = dict(expected_head=task['integrated_head'], canonical_sha=task['merge_sha'],
+                    scope_guard=lambda *args: None,
+                    preservation_chat_id='01a15d5d-1567-7b20-915f-d9e72f0af83a')
+        args.update(overrides)
+        return writer.cleanup_terminal_task(task['repo'], task['branch'], **args)
+
+    def assert_task_refs(self, repo, remote, task, *, present=True):
+        ref = 'refs/heads/' + task['branch']
+        for directory in (repo, remote):
+            head = fixtures.git(['show-ref', '--verify', ref], directory)
+            if present:
+                self.assertEqual(head.stdout.split(), [task['integrated_head'], ref])
+            else:
+                self.assertNotEqual(head.returncode, 0)
+
+    def test_scoped_cleanup_collects_only_archived_codex_refs(self):
+        repo, remote, task, saved = self.archived_codex_task()
+        for result in (gc.collect_record(task), self.collect_codex_task(task, preservation_chat_id=None)):
+            self.assertEqual(result['removed'], [])
+        self.assert_task_refs(repo, remote, task)
+        # A later fast-forward must retain exact ancestry of the archived task.
+        writer._ok(repo, 'checkout', '-b', 'subsequent')
+        writer._ok(repo, 'commit', '--allow-empty', '-m', 'further work')
+        new_tip = writer._ok(repo, 'rev-parse', 'HEAD')
+        writer._ok(repo, 'push', 'origin', 'HEAD:main')
+        writer._ok(repo, 'checkout', 'main')
+        writer._ok(repo, 'merge', '--ff-only', 'origin/main')
+        result = self.collect_codex_task(task, canonical_sha=new_tip)
+        self.assertEqual(['remote-branch', 'local-branch'], result['removed'])
+        self.assert_task_refs(repo, remote, task, present=False)
+        self.assertEqual(new_tip, writer._ok(remote, 'rev-parse', 'main'))
+        self.assertEqual((saved / 'original/integrated.txt').read_text(), 'integrated\n')
+        self.assertTrue(gc.preserved_integrated_history(task, task['integrated_head'], 'origin/main'))
+
+    def test_codex_archive_cannot_be_replaced_by_ref_only_receipt(self):
+        repo, remote, task, _ = self.archived_codex_task(archive=False)
+        self.assertEqual([], self.collect_codex_task(task)['removed'])
+        self.assert_task_refs(repo, remote, task)
+
+    def test_codex_missing_archive_evidence_keeps_refs(self):
+        repo, remote, task, saved = self.archived_codex_task()
+        for name in ('commits.bundle', 'receipt.json', 'review.json', 'original'):
+            with self.subTest(name=name):
+                path = saved / name
+                moved = path.rename(saved / 'withheld')
+                try:
+                    self.assertEqual([], self.collect_codex_task(task)['removed'])
+                    self.assert_task_refs(repo, remote, task)
+                finally:
+                    moved.rename(path)
+
+    def test_codex_recreated_checkout_or_dangling_link_keeps_refs(self):
+        repo, remote, task, saved = self.archived_codex_task()
+        checkout = Path(task['worktree'])
+        checkout.symlink_to(checkout.parent / 'missing')
+        self.assertEqual([], self.collect_codex_task(task)['removed'])
+        self.assertTrue(checkout.is_symlink())
+        checkout.unlink()
+        checkout.mkdir()
+        (checkout / 'new.txt').write_text('keep')
+        self.assertEqual([], self.collect_codex_task(task)['removed'])
+        self.assertEqual('keep', (checkout / 'new.txt').read_text())
+        self.assert_task_refs(repo, remote, task)
+
+    def test_codex_reappearance_during_remote_check_cannot_delete_either_ref(self):
+        repo, remote, task, saved = self.archived_codex_task()
+        real_git = writer._git
+        checkout = Path(task['worktree'])
+        def reappear(cwd, *args, **kwargs):
+            result = real_git(cwd, *args, **kwargs)
+            if args[:2] == ('ls-remote', '--heads') and args[-1] == 'refs/heads/' + task['branch']:
+                checkout.mkdir(exist_ok=True)
+            return result
+        with patch.object(writer, '_git', side_effect=reappear):
+            self.assertEqual([], self.collect_codex_task(task)['removed'])
+        self.assertTrue(checkout.is_dir())
+        self.assert_task_refs(repo, remote, task)
+
+    def test_codex_archive_rejects_changed_tip_or_changed_owner(self):
+        repo, remote, task, saved = self.archived_codex_task()
+        record = writer._task_record(repo, task['task_id'])
+        for change in (dict(status='active'), dict(roadmap_prompt_id='123456'),
+                       dict(integrated_head='0' * 40), dict(head_sha='0' * 40),
+                       dict(status='superseded', terminal_evidence='retired')):
+            with self.subTest(change=change):
+                writer._atomic_json(record, {**task, **change})
+                result = self.collect_codex_task(task)
+                if change.get('status') == 'active':
+                    self.assertEqual('nonterminal', result['reason'])
+                else:
+                    self.assertEqual([], result['removed'])
+                self.assert_task_refs(repo, remote, task)
+        writer._atomic_json(record, task)
+        old = writer._ok(repo, 'rev-parse', 'main^')
+        writer._ok(remote, 'update-ref', 'refs/heads/' + task['branch'], old)
+        self.assertEqual([], self.collect_codex_task(task)['removed'])
+        self.assertEqual(old, writer._ok(remote, 'rev-parse', task['branch']))
+        self.assertEqual(task['integrated_head'], writer._ok(repo, 'rev-parse', task['branch']))
+
+    def test_codex_reattached_branch_keeps_both_refs(self):
+        repo, remote, task, saved = self.archived_codex_task()
+        other = repo.parent / 'reopened'
+        real_git = writer._git
+
+        def reattach(cwd, *args, **kwargs):
+            result = real_git(cwd, *args, **kwargs)
+            if args[:2] == ('ls-remote', '--heads') and args[-1] == 'refs/heads/' + task['branch']:
+                writer._ok(repo, 'worktree', 'add', str(other), task['branch'])
+            return result
+
+        with patch.object(writer, '_git', side_effect=reattach):
+            self.assertEqual([], self.collect_codex_task(task)['removed'])
+        self.assertTrue((other / 'integrated.txt').is_file())
+        self.assert_task_refs(repo, remote, task)
+
+    def test_codex_changed_server_main_keeps_both_refs(self):
+        repo, remote, task, saved = self.archived_codex_task()
+        real_git = writer._git
+
+        def change_main(cwd, *args, **kwargs):
+            result = real_git(cwd, *args, **kwargs)
+            if args[:2] == ('ls-remote', '--heads') and args[-1] == 'refs/heads/' + task['branch']:
+                writer._ok(remote, 'update-ref', 'refs/heads/main', writer._ok(repo, 'rev-parse', 'main^'))
+            return result
+
+        with patch.object(writer, '_git', side_effect=change_main):
+            self.assertEqual([], self.collect_codex_task(task)['removed'])
+        self.assert_task_refs(repo, remote, task)
+
+    def test_codex_removed_original_between_deletions_preserves_local_branch(self):
+        repo, remote, task, saved = self.archived_codex_task()
+        real_git = writer._git
+
+        def lose_original(cwd, *args, **kwargs):
+            result = real_git(cwd, *args, **kwargs)
+            if args[:2] == ('push', 'origin') and result.returncode == 0:
+                (saved / 'original').rename(saved / 'withheld')
+            return result
+
+        with patch.object(writer, '_git', side_effect=lose_original):
+            self.assertEqual(['remote-branch'], self.collect_codex_task(task)['removed'])
+        self.assertEqual(task['integrated_head'], writer._ok(repo, 'rev-parse', task['branch']))
+        (saved / 'withheld').rename(saved / 'original')
+        self.assertEqual(['local-branch'], self.collect_codex_task(task)['removed'])
+        self.assert_task_refs(repo, remote, task, present=False)
+
+    def test_other_unmanaged_archive_remains_outside_codex_cleanup(self):
+        repo, remote, task, saved = self.archived_codex_task(outside=True)
+        self.assertEqual([], self.collect_codex_task(task)['removed'])
+        self.assert_task_refs(repo, remote, task)
+
     def test_superseded_integrated_history_requires_positive_terminal_evidence(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)

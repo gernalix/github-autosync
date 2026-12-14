@@ -132,6 +132,13 @@ def preserved_integrated_history(payload, tip, base):
             heads=writer._git(repo,'bundle','list-heads',str(bundle),'refs/heads/'+payload['branch'])
             if heads.returncode==0 and heads.stdout.split()==[tip,'refs/heads/'+payload['branch']]:return True
         except (OSError,ValueError,KeyError):continue
+    return _preserved_worktree(payload, tip)
+
+
+def _preserved_worktree(payload, tip, *, require_private=False):
+    # A ref-only bundle cannot establish what happened to the original files.
+    import hashlib
+    repo = Path(payload['repo_path'])
     root=writer.STATE_ROOT/'preserved-worktrees'/payload['repo'].replace('/','_')
     for path in root.glob('*/review.json'):
         try:
@@ -140,6 +147,10 @@ def preserved_integrated_history(payload, tip, base):
             if 'task_id' in review and review['task_id'] != payload.get('task_id'):continue
             if (review.get('disposition')!='integrated' or review.get('expected_head')!=tip
                     or review.get('worktree')!=payload.get('worktree')):continue
+            if require_private and (path.parent.is_symlink() or path.parent.stat().st_mode & 0o077
+                    or any((path.parent / name).is_symlink() for name in
+                           ('review.json', 'original', 'receipt.json', 'commits.bundle'))):
+                continue
             receipt=json.loads((path.parent/'receipt.json').read_text())
             if (receipt.get('status')!='archived' or receipt.get('head')!=tip
                     or receipt.get('source')!=payload.get('worktree')
@@ -247,15 +258,64 @@ def preserve_integrated_ref(payload, tip, base, chat_id, *, scope_guard, task_id
     return receipt
 
 
-def collect_record(payload, *, dry_run=False, scope_guard=None):
+def _archived_codex_refs(payload, tip, reviewed_main, *, before_delete=False):
+    """Authorize only refs of an absent, privately archived Desktop task."""
+    repo = Path(payload['repo_path'])
+    source = Path(payload['worktree'])
+    root = Path.home() / '.codex/worktrees'
+    if (source.parent.parent != root or source.name != repo.name
+            or not str(payload.get('actor', '')).startswith('codex-desktop:')
+            or payload.get('status') != 'merged' or payload.get('integration_state') != 'merged'
+            or payload.get('integration') != 'local-fast-forward' or payload.get('pr_number')
+            or payload.get('canonical_branch') != 'main' or not c3_allows(payload)
+            or payload['repo'].lower() == writer.ROADMAP_REPOSITORY.lower()
+            or payload['branch'] != 'task/' + payload.get('task_id', '')
+            or any(payload.get(k) != tip for k in ('head_sha', 'integrated_head', 'merge_sha'))):
+        return False
+    tracking = writer._git(repo, 'rev-parse', '--verify', 'refs/remotes/origin/main')
+    if (tracking.returncode or tracking.stdout.strip() != reviewed_main
+            or writer._git(repo, 'merge-base', '--is-ancestor', tip, reviewed_main).returncode
+            or not _preserved_worktree(payload, tip, require_private=True)):
+        return False
+    if before_delete:
+        main = writer._git(repo, 'ls-remote', '--heads', 'origin', 'refs/heads/main', timeout=20)
+        if main.returncode or main.stdout.split() != [reviewed_main, 'refs/heads/main']:
+            return False
+        ref = 'refs/heads/' + payload['branch']
+        head = writer._git(repo, 'rev-parse', '--verify', ref)
+        trees = writer._git(repo, 'worktree', 'list', '--porcelain', '-z')
+        if (head.returncode or head.stdout.strip() != tip or trees.returncode
+                or 'branch ' + ref in trees.stdout.split('\0')
+                or 'worktree ' + str(source) in trees.stdout.split('\0')):
+            return False
+    current = writer._task_by_branch(payload['repo'], payload['branch'])
+    if not current or current[1] != payload:
+        return False
+    try:
+        if source.resolve() != source:
+            return False
+        source.lstat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def collect_record(payload, *, dry_run=False, scope_guard=None, reviewed_main=None):
     if payload.get('status') not in {'merged','superseded'} or (payload.get('status')=='superseded' and not payload.get('terminal_evidence')):
         return {'removed': [], 'reason': 'nonterminal-active-or-recovery'}
     repo = Path(str(payload.get('repo_path') or '')).expanduser().resolve()
     branch = str(payload.get('branch') or '')
-    path = Path(str(payload.get('worktree') or '')).expanduser().resolve()
+    source = Path(str(payload.get('worktree') or '')).expanduser()
+    path = source.resolve()
+    refs_only = source.is_relative_to(Path.home() / '.codex/worktrees')
     if not branch.startswith('task/') or path == repo or not payload.get('worktree'):
         return {'removed': [], 'reason': 'invalid-target'}
-    if not path.is_relative_to(writer.WORKTREE_ROOT.resolve()):
+    if refs_only:
+        if scope_guard is None or reviewed_main is None or path != source:
+            return {'removed': [], 'reason': 'unmanaged-worktree'}
+    elif not path.is_relative_to(writer.WORKTREE_ROOT.resolve()):
         return {'removed': [], 'reason': 'unmanaged-worktree'}
     if not repo.is_dir() or writer._git(repo, 'rev-parse', '--is-inside-work-tree').returncode:
         return {'removed': [], 'reason': 'repository-unavailable'}
@@ -270,21 +330,24 @@ def collect_record(payload, *, dry_run=False, scope_guard=None):
         tip = expected
     else:
         tip = head.stdout.strip()
-    allowed=lambda: (c3_allows(payload) or preserved_integrated_history(payload,tip,base)
-                     or preserved_patch_equivalent(payload,tip,base))
+    def allowed(*, before_delete=False):
+        if refs_only:
+            return _archived_codex_refs(payload, tip, reviewed_main, before_delete=before_delete)
+        return (c3_allows(payload) or preserved_integrated_history(payload, tip, base)
+                or preserved_patch_equivalent(payload, tip, base))
     if not allowed():return {'removed':[],'reason':'nonterminal-active-or-recovery'}
-    preserved=preserved_patch_equivalent(payload,tip,base)
+    preserved = not refs_only and preserved_patch_equivalent(payload, tip, base)
     if expected and tip != expected and not (preserved or preserved_integrated_history(payload,tip,base)):
         return {'removed': [], 'reason': 'changed-after-merge'}
     if writer._git(repo, 'merge-base', '--is-ancestor', tip, base).returncode and not preserved:
         return {'removed': [], 'reason': 'unintegrated-tip'}
-    if path.exists():
+    if not refs_only and path.exists():
         dirty = writer._git(path, 'status', '--porcelain', '--untracked-files=all')
         actual = writer._git(path, 'rev-parse', 'HEAD')
         if (dirty.returncode or dirty.stdout.strip() or actual.returncode
                 or actual.stdout.strip() != tip or writer._operation_in_progress(path)):
             return {'removed': [], 'reason': 'dirty-changed-or-conflicted'}
-    if path.exists():
+    if not refs_only and path.exists():
         ignored = writer._git(path, 'ls-files', '--others', '--ignored', '--exclude-standard', '-z')
         locked = writer._git(path, 'rev-parse', '--git-path', 'locked')
         if ignored.returncode or ignored.stdout:
@@ -309,7 +372,7 @@ def collect_record(payload, *, dry_run=False, scope_guard=None):
         if not dry_run and scope_guard is not None: scope_guard(repo, payload.get('repo'))
     authorize()
     removed = []
-    if path.exists():
+    if not refs_only and path.exists():
         if not allowed():
             return {'removed': [], 'reason': 'active-at-delete'}
         authorize()
@@ -334,19 +397,22 @@ def collect_record(payload, *, dry_run=False, scope_guard=None):
         # A rebased task can have its reviewed original locally and the exact
         # integrated head remotely. Both need independent positive evidence.
         remote_tip=fields[0]
-        integrated_remote=((preserved and remote_tip == expected and
+        integrated_remote=not refs_only and ((preserved and remote_tip == expected and
                             writer._git(repo,'merge-base','--is-ancestor',remote_tip,base).returncode == 0)
                            or preserved_integrated_split_tips(payload,tip,remote_tip,base))
-        if len(fields) != 2 or (remote_tip != tip and not integrated_remote) or not allowed():
+        if (len(fields) != 2 or (remote_tip != tip and not integrated_remote)
+                or (not refs_only and not allowed())):
             return {'removed': removed, 'reason': 'remote-changed-or-active'}
         authorize()
+        if refs_only and not allowed(before_delete=True):
+            return {'removed': removed, 'reason': 'archive-changed-before-remote-delete'}
         if dry_run or writer._git(repo, 'push', 'origin',
                 '--force-with-lease=refs/heads/' + branch + ':' + remote_tip,
                 ':refs/heads/' + branch, timeout=30).returncode == 0:
             removed.append('remote-branch')
         else:
             return {'removed': removed, 'reason': 'remote-delete-refused'}
-    if not allowed():
+    if not refs_only and not allowed():
         return {'removed': removed, 'reason': 'active-at-local-delete'}
     if has_local:
         if not dry_run:
@@ -356,6 +422,8 @@ def collect_record(payload, *, dry_run=False, scope_guard=None):
         # Ancestry was proved against fetched canonical, not a stale local HEAD.
         # Compare-and-delete cannot remove a concurrently changed branch tip.
         authorize()
+        if refs_only and not allowed(before_delete=True):
+            return {'removed': removed, 'reason': 'archive-changed-before-local-delete'}
         if dry_run or writer._git(repo, 'update-ref', '-d', 'refs/heads/' + branch, tip).returncode == 0:
             removed.append('local-branch')
         else:

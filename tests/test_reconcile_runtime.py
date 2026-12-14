@@ -3,6 +3,8 @@ from __future__ import annotations
 from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
+import json
+import subprocess
 import unittest
 from unittest import mock
 
@@ -66,9 +68,6 @@ class ReconcileRuntimeTests(unittest.TestCase):
         self.assertEqual("api", runner.call_args.args[0][1])
 
     def test_repo_discovery_falls_back_to_graphql_when_rest_fails(self) -> None:
-        import json
-        import subprocess
-
         rest_failure = subprocess.CompletedProcess([], 1, stdout="", stderr="rate limited")
         graphql = subprocess.CompletedProcess(
             [],
@@ -90,6 +89,117 @@ class ReconcileRuntimeTests(unittest.TestCase):
         self.assertEqual(2, runner.call_count)
         self.assertEqual("api", runner.call_args_list[0].args[0][1])
         self.assertEqual("repo", runner.call_args_list[1].args[0][1])
+
+    def test_retry_only_reads_metadata_and_preserves_owner_filter(self):
+        errors = [
+            subprocess.CompletedProcess([], 1, "partial", "read: connection reset by peer"),
+            subprocess.CompletedProcess([], 1, "partial", "TLS handshake timeout"),
+        ]
+        payload = [[{"name": name, "html_url": f"https://github.com/{owner}/{name}",
+                     "owner": {"login": owner}} for name, owner in (("one", "gernalix"), ("two", "other"))]]
+        with (
+            mock.patch.object(autosync, "run", side_effect=[*errors, subprocess.CompletedProcess(
+                [], 0, json.dumps(payload), "")]) as run,
+            mock.patch.object(autosync.time, "sleep") as sleep,
+        ):
+            rows = autosync.github_repos("gernalix")
+        self.assertEqual([item["name"] for item in rows], ["one"])
+        sleep.assert_called_once_with(5)
+        commands = [call.args[0] for call in run.call_args_list]
+        self.assertEqual([cmd[:2] for cmd in commands], [["gh", "api"], ["gh", "repo"], ["gh", "api"]])
+        self.assertEqual(commands[0], commands[2])
+        self.assertEqual([call.kwargs["timeout"] for call in run.call_args_list], [120, 120, 20])
+
+    def test_access_quota_and_malformed_output_get_no_extra_request(self):
+        transient = subprocess.CompletedProcess([], 1, "", "error connecting to api.github.com")
+        for message, expected in (
+            ("HTTP 429: retry later", "rate_limit"), ("HTTP 403: rate limit", "rate_limit"),
+            ("HTTP 401: bad credentials", "access"), ("bws-credential: i/o timeout", "access"),
+            ("TLS certificate problem", "access"), ("cancelled", "command"), ("", "invalid_response"),
+        ):
+            failure = subprocess.CompletedProcess([], 1 if message else 0, "not json", message)
+            for order in ([failure, transient], [transient, failure]):
+                with (
+                    self.subTest(message=message),
+                    mock.patch.object(autosync, "run", side_effect=order) as run,
+                    mock.patch.object(autosync.time, "sleep") as sleep,
+                    self.assertRaisesRegex(autosync.AutosyncError, "^github_repo_list_failed$") as err,
+                ):
+                    autosync.github_repos("gernalix")
+                self.assertIn(expected, err.exception.causes)
+                self.assertEqual(run.call_count, 2)
+                sleep.assert_not_called()
+
+    def test_no_retry_when_budget_exhausted_or_manual(self):
+        transient = subprocess.CompletedProcess([], 1, "", "HTTP 503")
+        for manual, elapsed in ((False, 237), (True, 1)):
+            with (
+                self.subTest(manual=manual),
+                mock.patch.object(autosync, "run", return_value=transient) as run,
+                mock.patch.object(autosync.time, "monotonic", side_effect=[0, 0, 118, elapsed]),
+                mock.patch.object(autosync.time, "sleep") as sleep,
+                self.assertRaises(autosync.AutosyncError),
+            ):
+                autosync.github_repos("gernalix", retry_transport=not manual)
+            self.assertEqual(run.call_count, 2)
+            sleep.assert_not_called()
+
+    def test_deadline_is_rechecked_after_backoff(self):
+        transient = subprocess.CompletedProcess([], 1, "", "context deadline exceeded")
+        for after, calls in ((239, 3), (242, 2)):
+            with (
+                self.subTest(after=after),
+                mock.patch.object(autosync, "run", return_value=transient) as run,
+                mock.patch.object(autosync.time, "monotonic", side_effect=[0, 0, 115, 233, after]),
+                mock.patch.object(autosync.time, "sleep") as sleep,
+                self.assertRaises(autosync.AutosyncError),
+            ):
+                autosync.github_repos("gernalix")
+            sleep.assert_called_once_with(5)
+            self.assertEqual(run.call_count, calls)
+            if calls == 3:
+                self.assertEqual(run.call_args.kwargs["timeout"], 1)
+
+    def test_timed_out_read_can_use_graphql_but_manual_timeout_stops(self):
+        timeout = subprocess.TimeoutExpired(["gh"], 120, output="private")
+        with mock.patch.object(autosync, "run", side_effect=[
+            timeout, subprocess.CompletedProcess([], 0, "[]", "")]) as run:
+            self.assertEqual(autosync.github_repos("gernalix"), [])
+            self.assertEqual(run.call_count, 2)
+        with mock.patch.object(autosync, "run", side_effect=timeout) as run:
+            with self.assertRaises(subprocess.TimeoutExpired):
+                autosync.github_repos("gernalix", retry_transport=False)
+            run.assert_called_once()
+
+    def test_exhausted_reads_keep_failure_private_and_do_not_run_sync(self):
+        import tempfile
+        from contextlib import redirect_stderr
+
+        transient = subprocess.CompletedProcess([], 1, "private partial data", "HTTP 502 private details")
+        for as_json in (False, True):
+            log = StringIO()
+            with (
+                self.subTest(as_json=as_json),
+                tempfile.TemporaryDirectory() as root,
+                mock.patch.dict(autosync.os.environ, {"INVOCATION_ID": "fixture"}),
+                mock.patch.object(autosync, "megavault_inventory", return_value=[]),
+                mock.patch.object(autosync, "sync_changed_repo") as sync,
+                mock.patch.object(autosync, "audit_inventory") as audit,
+                mock.patch.object(autosync, "run", return_value=transient) as run,
+                mock.patch.object(autosync.time, "sleep"),
+                redirect_stderr(log),
+            ):
+                flags = ["--json"] if as_json else []
+                code = autosync.main([*flags, "--state-dir", root, "--no-telegram", "--no-data-mirror", "run"])
+            self.assertEqual(code, 75)
+            self.assertEqual(run.call_count, 3)
+            sync.assert_not_called()
+            audit.assert_not_called()
+            self.assertNotIn("private", log.getvalue())
+            if as_json:
+                self.assertEqual(json.loads(log.getvalue()), {"error": "github_repo_list_failed", "status": "error"})
+            else:
+                self.assertIn("transport, transport, transport", log.getvalue())
 
     def test_units_run_single_calendar_scheduler(self) -> None:
         service = (ROOT / "systemd/github-autosync.service").read_text()

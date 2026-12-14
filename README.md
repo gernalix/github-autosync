@@ -139,6 +139,13 @@ A deploy failure is surfaced as `runtime_deploy_failed` and does not advance the
 
 ## Change detection and local audit
 
+The scheduled job reads the repository list over REST, then falls back to GraphQL on failure.
+When both reads fail with a temporary transport error, the job waits five seconds and tries
+one final REST read for at most 20 seconds within the original four-minute discovery budget.
+Permission errors, rate limits and invalid replies get no additional attempt. A failed discovery
+keeps exit code 75 and records only fixed diagnostic labels in the service log. Sync begins
+only after a successful read. The forced manual path keeps its original two reads.
+
 Each run executes one command equivalent to:
 
 ```bash

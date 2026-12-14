@@ -144,7 +144,36 @@ def _normalize_repo_metadata(item: dict[str, Any], *, rest: bool) -> dict[str, s
     }
 
 
-def _github_repos_rest(owner: str) -> list[dict[str, str]] | None:
+class _ListingReadError(Exception):
+    """A fixed diagnostic label, never untrusted command output."""
+
+
+def _check_listing(result: subprocess.CompletedProcess[str]) -> None:
+    if result.returncode == 0:
+        return
+    message = (result.stderr or "").casefold()
+    if any(term in message for term in ("rate limit", "rate-limit", "http 429", "abuse detection")):
+        raise _ListingReadError("rate_limit")
+    if any(term in message for term in ("http 401", "http 403", "forbidden", "permission denied",
+                                         "unauthorized", "credential", "token", "authentication",
+                                         "gh auth", "bitwarden", "bws-", "certificate")):
+        raise _ListingReadError("access")
+    if result.returncode == 1 and any(term in message for term in (
+        "connection reset by peer", "i/o timeout", "context deadline exceeded", "tls handshake timeout",
+        "temporary failure in name resolution", "error connecting to api.github.com",
+        "http 502", "http 503", "http 504",
+    )):
+        raise _ListingReadError("transport")
+    raise _ListingReadError("command")
+
+
+class _ListingUnavailable(AutosyncError):
+    def __init__(self, failures: list[str]):
+        super().__init__("github_repo_list_failed")
+        self.causes = tuple(failures)
+
+
+def _github_repos_rest(owner: str, *, timeout: int = 120) -> list[dict[str, str]] | None:
     """Prefer REST to avoid coupling the minute timer to GraphQL quota."""
     result = run(
         [
@@ -158,10 +187,9 @@ def _github_repos_rest(owner: str) -> list[dict[str, str]] | None:
             "X-GitHub-Api-Version: 2022-11-28",
             "user/repos?affiliation=owner&per_page=100&sort=full_name",
         ],
-        timeout=120,
+        timeout=timeout,
     )
-    if result.returncode != 0:
-        return None
+    _check_listing(result)
     try:
         pages = json.loads(result.stdout)
     except json.JSONDecodeError:
@@ -184,7 +212,7 @@ def _github_repos_rest(owner: str) -> list[dict[str, str]] | None:
     return sorted(repos, key=lambda row: row["name"])
 
 
-def _github_repos_graphql(owner: str) -> list[dict[str, str]] | None:
+def _github_repos_graphql(owner: str, *, timeout: int = 120) -> list[dict[str, str]] | None:
     result = run(
         [
             "gh",
@@ -196,10 +224,9 @@ def _github_repos_graphql(owner: str) -> list[dict[str, str]] | None:
             "--json",
             "name,url,defaultBranchRef,pushedAt,isArchived",
         ],
-        timeout=120,
+        timeout=timeout,
     )
-    if result.returncode != 0:
-        return None
+    _check_listing(result)
     try:
         payload = json.loads(result.stdout)
     except json.JSONDecodeError:
@@ -216,15 +243,34 @@ def _github_repos_graphql(owner: str) -> list[dict[str, str]] | None:
     return sorted(repos, key=lambda row: row["name"])
 
 
-def github_repos(owner: str) -> list[dict[str, str]]:
-    """One metadata discovery path; REST first, GraphQL only as bounded fallback."""
-    repos = _github_repos_rest(owner)
-    if repos is not None:
-        return repos
-    repos = _github_repos_graphql(owner)
-    if repos is not None:
-        return repos
-    raise AutosyncError("github_repo_list_failed")
+def github_repos(owner: str, *, retry_transport: bool = True) -> list[dict[str, str]]:
+    """Finish repository discovery before allowing any repository operation."""
+    deadline = time.monotonic() + 240
+    failures: list[str] = []
+    for attempt, fetch in enumerate((_github_repos_rest, _github_repos_graphql, _github_repos_rest)):
+        if attempt == 2:
+            if not retry_transport or failures != ["transport", "transport"]:
+                break
+            if deadline - time.monotonic() < 6:
+                break
+            time.sleep(5)
+        remaining = int(deadline - time.monotonic()) if retry_transport else 120
+        if remaining < 1:
+            break
+        try:
+            repos = fetch(owner, timeout=min(20 if attempt == 2 else 120, remaining))
+        except _ListingReadError as error:
+            failures.append(str(error))
+            continue
+        except subprocess.TimeoutExpired:
+            if not retry_transport:
+                raise
+            failures.append("transport")
+            continue
+        if repos is not None:
+            return repos
+        failures.append("invalid_response")
+    raise _ListingUnavailable(failures)
 
 
 
@@ -1775,7 +1821,7 @@ def command_run(args: argparse.Namespace) -> int:
             ]
             inventory = raw_inventory if full_reconcile else filter_allowed_inventory(raw_inventory)
             try:
-                discovered_repos = github_repos(args.owner)
+                discovered_repos = github_repos(args.owner, retry_transport=not full_reconcile)
             except AutosyncError:
                 if not full_reconcile:
                     raise
@@ -2230,5 +2276,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.json
             else f"GitHub reconcile: controllo non completato ({str(exc)})."
         )
+        if isinstance(exc, _ListingUnavailable) and not args.json and os.environ.get("INVOCATION_ID"):
+            message += " Esiti letture " + ", ".join(exc.causes) + "."
         print(message, file=sys.stderr)
         return 75

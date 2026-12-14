@@ -17,6 +17,8 @@ repository:
 architecture:
   summary: >-
     github_autosync.py orchestrates allowlisted synchronization through autosync_core.py.
+    A final bounded inventory read can follow two temporary transport failures
+    before periodic reconciliation starts. Repository operations run once.
     repo_single_writer.py creates isolated task branches, publishes durable Git checkpoints
     and integrates locally on Fedora after validating the exact candidate.
     activity_journal.py owns append-only event normalization and cursor persistence.
@@ -201,7 +203,7 @@ references:
   c2: Historical-only schema name; no C2/C3 dispatch or lifecycle writes.
   megavault: /home/daniele/MegaVault/megavault.sqlite
 freshness:
-  reviewed_commit: 01c4e9f4c3d5f01916b0d644cc9dfe08aaf68449
+  reviewed_commit: b544eca74a57ce47f8fac2ec2d778a375f8e635d
   watch_paths:
   - github_credentials.py
   - private_bootstrap.py

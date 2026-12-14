@@ -203,7 +203,7 @@ references:
   c2: Historical-only schema name; no C2/C3 dispatch or lifecycle writes.
   megavault: /home/daniele/MegaVault/megavault.sqlite
 freshness:
-  reviewed_commit: b544eca74a57ce47f8fac2ec2d778a375f8e635d
+  reviewed_commit: e99dbb19cd1a6ff7933ff8685dffcf57969250a6
   watch_paths:
   - github_credentials.py
   - private_bootstrap.py

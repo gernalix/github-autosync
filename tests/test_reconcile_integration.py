@@ -47,6 +47,42 @@ class ReconcileIntegration(unittest.TestCase):
         return autosync.sync_changed_repo(self.repo, self.root, dry_run=False,
                                           inventory_entry=self.entry, auto_commit_dirty=True)
 
+    def test_periodic_exact_remote_proof_skips_only_matching_fetch(self) -> None:
+        counts = {"ref_probes": 0, "matching_fetches_skipped": 0}
+        def periodic():
+            return autosync.sync_changed_repo(self.repo, self.root, dry_run=False,
+                                              inventory_entry=self.entry, periodic_counters=counts)
+        with mock.patch.object(autosync, "run", wraps=autosync.run) as record:
+            self.assertEqual(("up_to_date", None), periodic())
+            self.assertEqual({"ref_probes": 1, "matching_fetches_skipped": 1}, counts)
+            self.assertFalse(any(c.args[0][:2] == ["git", "fetch"] for c in record.call_args_list))
+            peer = self.peer()
+            (peer / "advance.txt").write_text("new")
+            self.commit(peer, "remote advance")
+            self.assertEqual(0, git(peer, "push", "origin", "main").returncode)
+            self.assertEqual(("updated", None), periodic())
+            self.assertEqual((self.local / "advance.txt").read_text(), "new")
+            self.assertEqual({"ref_probes": 2, "matching_fetches_skipped": 1}, counts)
+            self.assertEqual(("up_to_date", None), self.reconcile())
+            self.assertEqual(2, sum(c.args[0][:2] == ["git", "fetch"] for c in record.call_args_list))
+
+    def test_periodic_requires_tracking_ref_and_exact_advertisement(self) -> None:
+        counts = {"ref_probes": 0, "matching_fetches_skipped": 0}
+        self.assertEqual(0, git(self.local, "update-ref", "-d", "refs/remotes/origin/main").returncode)
+        real = autosync.run
+        def run(cmd, *args, **kwargs):
+            output = real(cmd, *args, **kwargs)
+            if cmd[:2] == ["git", "ls-remote"] and counts["ref_probes"] > 1:
+                output.stdout = output.stdout.replace("refs/heads/main", "refs/heads/unrelated")
+            return output
+        with mock.patch.object(autosync, "run", side_effect=run) as record:
+            for _ in range(2):
+                result = autosync.sync_changed_repo(self.repo, self.root, dry_run=False,
+                                                    inventory_entry=self.entry, periodic_counters=counts)
+                self.assertEqual(("up_to_date", None), result)
+            self.assertEqual(2, sum(c.args[0][:2] == ["git", "fetch"] for c in record.call_args_list))
+            self.assertEqual({"ref_probes": 2, "matching_fetches_skipped": 0}, counts)
+
     def test_missing_tracking_ref_with_narrow_refspec_is_repaired(self) -> None:
         self.assertEqual(0, git(self.local, "branch", "--unset-upstream").returncode)
         self.assertEqual(0, git(self.local, "config", "--replace-all", "remote.origin.fetch", "+refs/heads/other:refs/remotes/origin/other").returncode)

@@ -68,7 +68,7 @@ class ReconcileRuntimeTests(unittest.TestCase):
         self.assertEqual("api", runner.call_args.args[0][1])
 
     def test_repo_discovery_falls_back_to_graphql_when_rest_fails(self) -> None:
-        rest_failure = subprocess.CompletedProcess([], 1, stdout="", stderr="rate limited")
+        rest_failure = subprocess.CompletedProcess([], 1, stdout="", stderr="HTTP 502")
         graphql = subprocess.CompletedProcess(
             [],
             0,
@@ -127,8 +127,16 @@ class ReconcileRuntimeTests(unittest.TestCase):
                 ):
                     autosync.github_repos("gernalix")
                 self.assertIn(expected, err.exception.causes)
-                self.assertEqual(run.call_count, 2)
+                stop_first = order[0] is failure and expected in {"access", "rate_limit"}
+                self.assertEqual(run.call_count, 1 if stop_first else 2)
                 sleep.assert_not_called()
+
+    def test_manual_listing_keeps_explicit_fallback_after_access_error(self):
+        denied = subprocess.CompletedProcess([], 1, "", "HTTP 401")
+        empty = subprocess.CompletedProcess([], 0, "[]", "")
+        with mock.patch.object(autosync, "run", side_effect=[denied, empty]) as run:
+            self.assertEqual(autosync.github_repos("gernalix", retry_transport=False), [])
+            self.assertEqual(run.call_count, 2)
 
     def test_no_retry_when_budget_exhausted_or_manual(self):
         transient = subprocess.CompletedProcess([], 1, "", "HTTP 503")
@@ -210,7 +218,8 @@ class ReconcileRuntimeTests(unittest.TestCase):
         )
         self.assertNotIn("ExecStart=/home/daniele/.local/bin/github-reconcile", service)
         self.assertIn("TimeoutStartSec=10min", service)
-        self.assertIn("OnCalendar=*-*-* *:*:00", timer)
+        self.assertEqual([x for x in timer.splitlines() if x.startswith("OnCalendar=")],
+                         ["OnCalendar=*-*-* *:42:55"])
         self.assertIn("Persistent=true", timer)
         self.assertIn("AccuracySec=1s", timer)
 

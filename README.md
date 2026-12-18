@@ -107,7 +107,7 @@ local finish command does not mutate its lifecycle or start C3 workers.
 
 ## Responsibilities
 
-- execute one GitHub metadata discovery query per timer run, then immediately filter it to the managed allowlist;
+- start one paginated GitHub repository listing per ordinary run and immediately filter it to the managed allowlist;
 - persist a compact fingerprint only for managed repositories in `/home/daniele/.local/state/codex-github-autosync/repo-state.json`;
 - clone a missing managed repository into its MegaVault canonical worktree when one is registered, otherwise under `/home/daniele/projects/<repo>`;
 - fetch/update a managed repository when its GitHub metadata fingerprint changes;
@@ -119,15 +119,24 @@ local finish command does not mutate its lifecycle or start C3 workers.
 - never stash, hard-reset, force-pull or force-push user work; unresolved semantic conflicts remain deferred for review;
 - register genuinely new managed repositories in MegaVault when its worktree is clean and synchronized;
 - expose truthful machine-readable states: `ok`, `partial`, `deferred`, `error`, or `locked`;
-- deploy explicitly allowlisted local runtimes once per checked-out revision and retry failed deploys on later minute ticks;
+- deploy an allowlisted local runtime only when its deployed inputs change and retry failures on later runs;
 - report health only through the existing Uptime Kuma Push monitor; this service sends no Telegram notifications;
-- run from a `systemd --user` calendar timer every minute.
+- run hourly at `*:42:55` from the existing persistent user timer.
 
 The periodic path no longer uses `ghorg --fetch-all`. `ghorg` can still be used manually for bootstrap/recovery, but it is not part of the steady-state timer.
 
 ### Runtime deployment after sync
 
-Repositories that have a local runtime may opt into a narrow, explicit post-sync deploy command. Deployment is keyed by the checked-out commit SHA and persisted in `runtime-deploy-state.json`, so a given revision is deployed once, while a failed deployment is retried on the next minute tick without repeating Git work.
+The SHA in `runtime-deploy-state.json` records the last successful deployment.
+The first installation still runs the allowlisted command. Later Workflowy
+runs compare that SHA directly with the checked-out HEAD using local Git
+objects. Changes to `src/workflowy_importer/`, `deploy_runtime.py`, installed
+service, timer or path units under `deploy/systemd/`, build requirements,
+dependencies or entry points trigger deployment. Deletions and renames count.
+Documentation, tests, example files and version metadata alone leave the
+running bridge and receipt intact. The summary counts these decisions as
+`runtime_unchanged`. Missing comparison evidence blocks deployment. A later
+documentation commit cannot conceal a previously failed runtime update.
 
 Current deploy contracts:
 
@@ -139,20 +148,31 @@ A deploy failure is surfaced as `runtime_deploy_failed` and does not advance the
 
 ## Change detection and local audit
 
-The scheduled job reads the repository list over REST, then falls back to GraphQL on failure.
+The scheduled job reads the repository list over REST. An access denial
+or rate limit stops scheduled discovery immediately. Other failure classes
+can fall back to GraphQL.
 When both reads fail with a temporary transport error, the job waits five seconds and tries
 one final REST read for at most 20 seconds within the original four-minute discovery budget.
-Permission errors, rate limits and invalid replies get no additional attempt. A failed discovery
+Invalid replies never trigger the third attempt. A failed discovery
 keeps exit code 75 and records only fixed diagnostic labels in the service log. Sync begins
 only after a successful read. The forced manual path keeps its original two reads.
 
-Each run executes one command equivalent to:
+The fallback uses
 
 ```bash
 gh repo list gernalix --limit 1000 --json name,url,defaultBranchRef,pushedAt,isArchived
 ```
 
 The result is filtered immediately to the allowlist. The fingerprint uses remote URL, default branch, `pushedAt`, and archived state.
+
+For changed metadata the periodic path counts its branch checks in
+`ref_probes`. It can skip a redundant fetch only when the exact branch
+advertised by the current `ls-remote`, HEAD and the configured tracking
+commit all agree. See `matching_fetches_skipped` for the count. Missing
+or different refs keep the normal fetch and recovery checks. A forced
+manual reconciliation retains full fetches. No proof is cached for another
+consumer. Fedora External Updater independently checks the published branch
+at library update time. The MegaVault inventory runs against separate mirrors.
 
 If a managed repository's fingerprint changed, that repository enters the network Git reconciliation path. If the fingerprint is unchanged, `github-autosync` still checks the selected local worktree without fetching: origin, branch/upstream, dirty state, and the already-known ahead/behind relation are inspected. This catches local-only changes such as commits created by Codex. A clean ahead-only checkout can therefore be pushed even though GitHub's `pushedAt` has not changed yet.
 
@@ -241,10 +261,12 @@ User units:
 ```text
 github-autosync.service
 github-autosync.timer
+github-autosync-watchdog.service
+github-autosync-watchdog.timer
 ```
 
 Install or update the global command and user timer with `python3 install_systemd.py`.
-The one-minute calendar timer has `Persistent=true`; systemd coalesces ticks while
+The hourly calendar timer has `Persistent=true`. Systemd coalesces ticks while
 the oneshot service is already running. A process lock also excludes manual runs.
 The timer deliberately executes the lightweight fingerprint/audit `run` path, not
 the forced `reconcile-all` path, so routine heartbeats do not require a full network
@@ -254,15 +276,45 @@ Monitor's separate result/freshness evidence for delivery and service health; a
 source check or completed repository reconciliation is not proof of a delivered
 heartbeat. Repository findings remain visible in the synchronizer's own structured
 result rather than being reported as a second health transport.
-In ordinary mutation mode, the Fedora bootstrap also compares the installed user units with the repository copies;
-after a canonical checkout advances, the next reconcile repairs stale unit files and
-reloads systemd automatically. An independent `github-autosync-watchdog.timer` runs every
-five minutes outside the primary reconcile service: it can safely fast-forward a clean
-`github-autosync/main` checkout to the fetched `origin/main`, reinstall stale user units,
-re-enable the primary timers, and kick one non-blocking reconcile. It refuses dirty,
-wrong-branch, or non-fast-forward checkouts instead of resetting user work. This separates
-recovery from the component being recovered, so a stopped primary timer cannot indefinitely
-prevent its own fix from being deployed. In opt-in audit mode, both services report only; see [cutover and restore](docs/AUDIT_MODE.md#optional-cutover-of-both-timers).
+
+### Local recovery and hourly rollout
+
+The independent watchdog checks the four managed files and reads the user
+manager once, five minutes after the previous check completes. It uses local
+sockets only. A healthy check has empty `actions`, with no Git, network,
+installer, service start or manager reload. Before repairing a fault it
+requires a clean canonical checkout matching the cached upstream. A mask,
+ambiguous state or uncertain checkout blocks repairs. The watchdog and
+installer share the same local lock. The ordinary bootstrap uses the same
+file comparison and only requests a scoped refresh on drift.
+
+Missing or stale managed files are restored selectively. Only changed files
+or reported manager drift need a reload. A disabled or stopped primary timer
+can be restored and verified. A timer missing its next tick is rearmed.
+An abnormal process termination or a missed run older than 69 minutes may
+cause one nonblocking start after a second state check. Attempts are limited
+to one per hour and suppressed on an active or imminent run. An exit-code
+failure, including an access denial, stays visible until the ordinary retry.
+Opt-in audit mode remains read-only. See [cutover and restore](docs/AUDIT_MODE.md#optional-cutover-of-both-timers).
+
+1. Before lengthening the interval, verify that Fedora System Monitor uses
+   4,500 seconds for this job and still rejects failures. Keep its Kuma
+   heartbeat cadence independent of the 3,600-second job interval.
+2. Record the canonical revision, previous unit files, timer overrides and
+   enablement. After local integration run `python3 install_systemd.py --units-only`
+   in the canonical checkout. This refreshes changed files without reinstalling
+   global commands or changing enablement. Only the exact historical five-minute
+   override `github-autosync.timer.d/70-system-lightening.conf` is retired,
+   retaining a sibling `.conf.before-hourly` copy. Other overrides remain intact.
+3. Check the effective calendar, both enabled timers, the next scheduled
+   result, the watchdog actions, the monitor age and persisted Kuma samples.
+   The ordinary target is 24 daily runs. Persistent catch-up, clock changes
+   and confirmed fault recovery can change the observed count.
+4. To roll back, integrate a reviewed inverse patch through `repo-task`,
+   restore only the saved units and retired override after checking for
+   concurrent changes, reload the manager once and verify both timers.
+   Restore the previous freshness limit only after confirming the old
+   schedule and a fresh success. Keep all task, credential and deployment state.
 
 `github-reconcile` remains the manual forced `reconcile-all` command. It prints a
 short Italian summary. `--json` emits the full machine-readable result; an unresolved

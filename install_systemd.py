@@ -2,16 +2,12 @@
 """Install the existing user service as the sole periodic reconciler."""
 from __future__ import annotations
 
+import argparse
 import getpass
-from pathlib import Path
-import shutil
 import subprocess
 
 import install_global_command
-
-
-ROOT = Path(__file__).resolve().parent
-UNITS = ("github-autosync.service", "github-autosync.timer", "github-autosync-watchdog.service", "github-autosync-watchdog.timer")
+import systemd_runtime
 
 
 def checked(*args: str) -> None:
@@ -19,20 +15,22 @@ def checked(*args: str) -> None:
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--units-only", action="store_true", help="Refresh changed files without enabling or starting units")
+    args = parser.parse_args()
+    with systemd_runtime.WatchdogLock():
+        changed = systemd_runtime.refresh()
+        if changed:
+            checked("systemctl", "--user", "daemon-reload")
+    if args.units_only:
+        print(f"Changed managed files: {len(changed)}")
+        return 0
     install_global_command.main()
-    target = Path.home() / ".config" / "systemd" / "user"
-    target.mkdir(parents=True, exist_ok=True)
-    for name in UNITS:
-        source = ROOT / "systemd" / name
-        destination = target / name
-        if not destination.exists() or destination.read_bytes() != source.read_bytes():
-            shutil.copyfile(source, destination)
-    checked("systemctl", "--user", "daemon-reload")
     for legacy in ("codex-github-autosync.timer",):
         subprocess.run(["systemctl", "--user", "disable", "--now", legacy],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
     checked("systemctl", "--user", "enable", "--now", "github-autosync.timer")
-    # Retired PR integrator must stay disabled even after watchdog reinstall.
+    # Explicit installation must leave the retired PR integrator disabled.
     subprocess.run(["systemctl", "--user", "disable", "--now", "repo-integrator.timer"],
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
     checked("systemctl", "--user", "enable", "--now", "github-autosync-watchdog.timer")

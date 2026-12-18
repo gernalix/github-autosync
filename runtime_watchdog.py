@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import argparse
-import fcntl
 import json
 from pathlib import Path
 import subprocess
+import time
 from typing import Any
 
 import local_drift
+import systemd_runtime
+from systemd_runtime import WatchdogLock
 
 REPO = Path.home() / "projects" / "github-autosync"
 STATE_DIR = Path.home() / ".local" / "state" / "codex-github-autosync"
@@ -28,136 +30,170 @@ def run(cmd: list[str], cwd: Path | None = None, *, timeout: int = 120) -> subpr
     )
 
 
-class WatchdogLock:
-    def __init__(self, path: Path):
-        self.path = path
-        self.handle: Any = None
-
-    def __enter__(self) -> "WatchdogLock":
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.handle = self.path.open("w", encoding="utf-8")
-        fcntl.flock(self.handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return self
-
-    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
-        if self.handle:
-            fcntl.flock(self.handle.fileno(), fcntl.LOCK_UN)
-            self.handle.close()
+TIMER = "github-autosync.timer"
+SERVICE = "github-autosync.service"
+RECOVERY_WINDOW = 3600
+# Leave nine minutes for the normal oneshot, and six for the next local check.
+STALE_AFTER = 4140
+FIELDS = ("Id,LoadState,UnitFileState,ActiveState,SubState,Result,Type,Triggers,"
+          "ActiveEnterTimestamp,LastTriggerUSec,ExecMainExitTimestamp,"
+          "NextElapseUSecRealtime,NeedDaemonReload")
 
 
-def _git(*args: str, timeout: int = 120) -> subprocess.CompletedProcess[str]:
-    return run(["git", *args], REPO, timeout=timeout)
+def _manager(*args: str) -> str:
+    result = run(["systemctl", "--user", *args], timeout=25)
+    if result.returncode:
+        raise RuntimeError("local-manager-failed")
+    return result.stdout
 
 
-def refresh_checkout() -> dict[str, Any]:
-    if not (REPO / ".git").exists():
-        return {"status": "blocked", "reason": "repo-missing"}
+def _snapshot() -> tuple[dict[str, str], dict[str, str]]:
+    raw = _manager("show", "--timestamp=unix", "--property=" + FIELDS, TIMER, SERVICE)
+    states = {}
+    for block in raw.strip().split("\n\n"):
+        unit = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
+        states[unit.get("Id")] = unit
+    if set(states) != {TIMER, SERVICE}:
+        raise RuntimeError("local-state-unavailable")
+    return states[TIMER], states[SERVICE]
 
-    branch = _git("branch", "--show-current", timeout=30)
-    if branch.returncode or branch.stdout.strip() != CANONICAL_BRANCH:
-        return {"status": "blocked", "reason": "wrong-branch"}
 
-    dirty = _git("status", "--porcelain", timeout=30)
-    if dirty.returncode:
-        return {"status": "blocked", "reason": "status-failed"}
-    if dirty.stdout.strip():
-        return {"status": "blocked", "reason": "dirty-worktree"}
+def _epoch(unit: dict[str, str], key: str) -> int:
+    stamp = unit.get(key, "")
+    if not stamp:
+        return 0
+    if not stamp.startswith("@") or not stamp[1:].isdigit():
+        raise RuntimeError("invalid-local-timestamp")
+    return int(stamp[1:])
 
-    fetched = _git(
-        "fetch",
-        "--no-tags",
-        "origin",
-        f"+refs/heads/{CANONICAL_BRANCH}:refs/remotes/origin/{CANONICAL_BRANCH}",
-        timeout=180,
+
+def _require_checkout() -> None:
+    # Only needed before a repair. No fetch, no network-capable Git helper.
+    check = local_drift.inspect_checkout(
+        REPO, "https://github.com/gernalix/github-autosync", CANONICAL_BRANCH,
     )
-    if fetched.returncode:
-        return {"status": "blocked", "reason": "fetch-failed"}
-
-    head = _git("rev-parse", "HEAD", timeout=30)
-    remote = _git("rev-parse", f"refs/remotes/origin/{CANONICAL_BRANCH}", timeout=30)
-    if head.returncode or remote.returncode:
-        return {"status": "blocked", "reason": "rev-parse-failed"}
-    head_sha = head.stdout.strip()
-    remote_sha = remote.stdout.strip()
-    if head_sha == remote_sha:
-        return {"status": "current", "head": head_sha}
-
-    relation = _git("merge-base", "--is-ancestor", head_sha, remote_sha, timeout=30)
-    if relation.returncode != 0:
-        return {"status": "blocked", "reason": "non-fast-forward", "head": head_sha, "remote": remote_sha}
-
-    merged = _git("merge", "--ff-only", remote_sha, timeout=180)
-    if merged.returncode:
-        return {"status": "blocked", "reason": "fast-forward-failed", "head": head_sha, "remote": remote_sha}
-    return {"status": "updated", "head": remote_sha}
+    if check.get("status") != "current":
+        raise RuntimeError("checkout-not-current")
 
 
-def install_runtime() -> dict[str, Any]:
-    installer = REPO / "install_systemd.py"
-    if not installer.is_file():
-        return {"status": "blocked", "reason": "installer-missing"}
-    proc = run(["/usr/bin/python3", str(installer)], REPO, timeout=180)
-    if proc.returncode:
-        return {
-            "status": "blocked",
-            "reason": "install-failed",
-            "detail": (proc.stderr.strip() or proc.stdout.strip())[-500:],
-        }
-    return {"status": "ok"}
+def _recover_service(reason: str, now: int, last_exit: int) -> str:
+    marker = STATE_DIR / "last-local-recovery"
+    if marker.is_file():
+        last = marker.read_text(encoding="ascii").strip()
+        if not last.isdigit():
+            raise RuntimeError("invalid-recovery-marker")
+        if now - int(last) < RECOVERY_WINDOW or (last_exit and int(last) >= last_exit):
+            return "recovery-already-requested"
+    _require_checkout()
+    # Do not race a regular run or a fresh successful exit.
+    timer, unit = _snapshot()
+    if (timer.get("ActiveState") != "active" or unit.get("ActiveState") not in {"inactive", "failed"}
+            or _epoch(timer, "NextElapseUSecRealtime") - now < 120
+            or _epoch(unit, "ExecMainExitTimestamp") != last_exit):
+        return "state-changed"
+    # Reserve the bounded attempt before enqueueing, including uncertain responses.
+    tmp = marker.with_suffix(".tmp")
+    tmp.write_text(str(now), encoding="ascii")
+    tmp.replace(marker)
+    _manager("start", "--no-block", SERVICE)
+    return reason
 
 
-def kick_reconcile() -> dict[str, Any]:
-    reset = run(["systemctl", "--user", "reset-failed", "github-autosync.service"], timeout=30)
-    enabled = run(
-        ["systemctl", "--user", "enable", "--now", "github-autosync.timer"],
-        timeout=60,
-    )
-    started = run(
-        ["systemctl", "--user", "start", "--no-block", "github-autosync.service"],
-        timeout=30,
-    )
-    return {
-        "status": "ok" if enabled.returncode == 0 and started.returncode == 0 else "blocked",
-        "reset_failed_rc": reset.returncode,
-        "enable_rc": enabled.returncode,
-        "start_rc": started.returncode,
-    }
+def _local_check(actions: list[str]) -> str:
+    plan = systemd_runtime.changes()
+    if plan:
+        _require_checkout()
+        # Explicit masks are a stop request, never install over them.
+        for unit in systemd_runtime.UNITS:
+            if (systemd_runtime.TARGET / unit).is_symlink():
+                raise RuntimeError("unit-link-or-mask")
+        changed = systemd_runtime.refresh()
+        if changed:
+            actions.append("restore-units")
+            _manager("daemon-reload")
+            actions.append("reload")
+    timer, service = _snapshot()
+    if any(v.get("NeedDaemonReload") == "yes" for v in (timer, service)) and "reload" not in actions:
+        _require_checkout()
+        _manager("daemon-reload")
+        actions.append("reload")
+        timer, service = _snapshot()
+    if (any(v.get("LoadState") != "loaded" or v.get("NeedDaemonReload") != "no" for v in (timer, service))
+            or timer.get("Triggers") != SERVICE or service.get("Type") != "oneshot"):
+        raise RuntimeError("unexpected-unit-definition")
+    enabled = timer.get("UnitFileState")
+    state = timer.get("ActiveState")
+    if enabled not in {"enabled", "enabled-runtime", "disabled"}:
+        raise RuntimeError("timer-not-repairable")
+    if state in {"activating", "deactivating", "reloading"}:
+        return "transition"
+    if state not in {"active", "inactive", "failed"}:
+        raise RuntimeError("unknown-timer-state")
+    if enabled == "disabled" or state != "active":
+        _require_checkout()
+        if enabled == "disabled":
+            _manager("enable", "--now", TIMER)
+            actions.append("enable-timer")
+        else:
+            _manager("start", TIMER)
+            actions.append("start-timer")
+        timer, service = _snapshot()
+        if timer.get("ActiveState") != "active" or timer.get("UnitFileState") not in {"enabled", "enabled-runtime"}:
+            raise RuntimeError("timer-recovery-unconfirmed")
+        # Persistent timers may already have enqueued a missed run.
+        return "timer-restored"
+
+    if service.get("ActiveState") in {"active", "activating", "deactivating", "reloading"}:
+        return "already-running"
+    if service.get("ActiveState") not in {"inactive", "failed"}:
+        raise RuntimeError("unknown-service-state")
+    now = int(time.time())
+    due = _epoch(timer, "NextElapseUSecRealtime")
+    if not due or due < now - 60:
+        _require_checkout()
+        _manager("restart", TIMER)
+        actions.append("rearm-timer")
+        timer, _ = _snapshot()
+        if timer.get("ActiveState") != "active" or _epoch(timer, "NextElapseUSecRealtime") <= now:
+            raise RuntimeError("timer-rearm-unconfirmed")
+        return "timer-rearmed"
+    if due - now < 120:
+        return "regular-run-imminent"
+
+    result = service.get("Result")
+    last_exit = _epoch(service, "ExecMainExitTimestamp")
+    if result in {"signal", "timeout", "core-dump", "oom-kill", "resources"}:
+        reason = "recover-abnormal-termination"
+    elif result != "success" or service.get("ActiveState") == "failed":
+        # Exit-code includes access and quota failures. Keep their evidence
+        # and let the next ordinary tick retry, without querying the provider.
+        return "failed-awaiting-scheduled-retry"
+    else:
+        trigger = _epoch(timer, "LastTriggerUSec")
+        reference = last_exit or _epoch(timer, "ActiveEnterTimestamp")
+        if not reference:
+            raise RuntimeError("no-local-time-reference")
+        if now - reference <= STALE_AFTER or (trigger and now - trigger < 600):
+            return "healthy"
+        reason = "recover-missed-run"
+    outcome = _recover_service(reason, now, last_exit)
+    if outcome == reason:
+        actions.append("start-service")
+    return outcome
 
 
 def repair() -> dict[str, Any]:
-    checkout = refresh_checkout()
-    if checkout.get("status") == "blocked":
-        reason = str(checkout.get("reason") or "blocked")
-        return {
-            "status": "blocked",
-            "checkout": checkout,
-            "install": {"status": "skipped", "reason": "checkout-blocked"},
-            "kick": {"status": "skipped", "reason": "checkout-blocked"},
-            "blockers": [f"checkout:{reason}"],
-        }
-
-    install = install_runtime()
-    if install.get("status") == "blocked":
-        reason = str(install.get("reason") or "blocked")
-        return {
-            "status": "blocked",
-            "checkout": checkout,
-            "install": install,
-            "kick": {"status": "skipped", "reason": "install-blocked"},
-            "blockers": [f"install:{reason}"],
-        }
-
-    kick = kick_reconcile()
-    blockers = []
-    if kick.get("status") == "blocked":
-        blockers.append(f"kick:{kick.get('reason', 'blocked')}")
-    return {
-        "status": "blocked" if blockers else "ok",
-        "checkout": checkout,
-        "install": install,
-        "kick": kick,
-        "blockers": blockers,
-    }
+    actions: list[str] = []
+    try:
+        reason = _local_check(actions)
+        status = "ok"
+    except RuntimeError as err:
+        reason, status = str(err), "blocked"
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        reason, status = "local-check-failed", "blocked"
+    return {"status": status, "reason": reason, "actions": actions,
+            "install": {"status": "ok" if "restore-units" in actions else "skipped"},
+            "kick": {"status": "ok" if "start-service" in actions else "skipped"}}
 
 
 def audit() -> dict[str, Any]:

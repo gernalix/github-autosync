@@ -1,8 +1,8 @@
 [Unit]
-Description=Run safe gernalix GitHub autosync
+Description=Reconcile managed repositories hourly outside Fedora inventory scans
 
 [Timer]
-OnCalendar=*-*-* *:*:00
+OnCalendar=*-*-* *:42:55
 AccuracySec=1s
 RandomizedDelaySec=0
 Persistent=true

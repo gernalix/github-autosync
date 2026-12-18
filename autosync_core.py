@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -15,10 +16,12 @@ from github_credentials import prepare_process
 import sys
 import tempfile
 import time
+import tomllib
 from typing import Any
 from uuid import uuid4
 
 import repo_single_writer
+import systemd_runtime
 from autosync_errors import AutosyncError
 from activity_journal import (
     ACTIVITY_LOG_FILE, ACTIVITY_DATA_STATE_FILE, ACTIVITY_SCHEMA_VERSION,
@@ -174,7 +177,7 @@ class _ListingUnavailable(AutosyncError):
 
 
 def _github_repos_rest(owner: str, *, timeout: int = 120) -> list[dict[str, str]] | None:
-    """Prefer REST to avoid coupling the minute timer to GraphQL quota."""
+    """Prefer REST to avoid coupling scheduled runs to GraphQL quota."""
     result = run(
         [
             "gh",
@@ -261,6 +264,9 @@ def github_repos(owner: str, *, retry_transport: bool = True) -> list[dict[str, 
             repos = fetch(owner, timeout=min(20 if attempt == 2 else 120, remaining))
         except _ListingReadError as error:
             failures.append(str(error))
+            # A second API protocol would query the same provider again.
+            if retry_transport and str(error) in {"access", "rate_limit"}:
+                break
             continue
         except subprocess.TimeoutExpired:
             if not retry_transport:
@@ -331,6 +337,42 @@ def save_runtime_deploy_state(state_dir: Path, state: dict[str, str]) -> None:
     os.replace(tmp, path)
 
 
+def _workflowy_runtime_changed(worktree: Path, deployed: str, head: str) -> bool:
+    """Compare the two actual trees, including removed/renamed runtime files."""
+    if not all(re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", s) for s in (deployed, head)):
+        raise ValueError("unverified deployment revision")
+
+    def local(*args: str) -> str:
+        result = run(["git", "--no-lazy-fetch", *args], worktree, timeout=30)
+        if result.returncode:
+            raise ValueError("deployment comparison failed")
+        return result.stdout
+
+    paths = local("diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only",
+                  "-z", deployed, head, "--").split("\0")
+    for path in paths:
+        if path == "deploy_runtime.py" or path.startswith("src/workflowy_importer/"):
+            return True
+        if Path(path).parent == Path("deploy/systemd") and path.endswith((".service", ".timer", ".path")):
+            return True
+    if "pyproject.toml" not in paths:
+        return False
+
+    def runtime_spec(rev: str) -> tuple | None:
+        if not local("ls-tree", "-z", rev, "--", "pyproject.toml"):
+            return None
+        spec = tomllib.loads(local("cat-file", "blob", rev + ":pyproject.toml"))
+        project = spec.get("project", {})
+        tool = spec.get("tool", {})
+        if not isinstance(project, dict) or not isinstance(tool, dict):
+            raise ValueError("invalid project metadata")
+        return (spec.get("build-system"), tool.get("setuptools"),
+                *(project.get(k) for k in ("name", "requires-python", "dependencies", "optional-dependencies",
+                                           "scripts", "gui-scripts", "entry-points", "dynamic")))
+
+    return runtime_spec(deployed) != runtime_spec(head)
+
+
 def deploy_runtime_if_needed(
     repo_key: str,
     worktree: Path,
@@ -354,6 +396,15 @@ def deploy_runtime_if_needed(
     entrypoint = worktree / command[-1]
     if not entrypoint.is_file():
         return "failed", f"runtime_deploy_entrypoint_missing:{command[-1]}"
+    if repo_key == "gernalix/workflowy-importer" and repo_key in deployed_state:
+        try:
+            changed = _workflowy_runtime_changed(worktree, deployed_state[repo_key], head_sha)
+        except (ValueError, OSError, subprocess.TimeoutExpired):
+            return "failed", "runtime_deploy_comparison_unavailable"
+        if not changed:
+            # Keep the last actual deployment receipt. No restart, fake deploy
+            # or missed retry when an earlier code update has failed.
+            return "runtime_unchanged", head_sha
     if dry_run:
         return "would_deploy", head_sha
 
@@ -827,9 +878,9 @@ def _git_operation(worktree: Path) -> str | None:
 
 def _remote_tracking(
     worktree: Path, *, remote_name: str, local_branch: str, default_branch: str,
-    dry_run: bool,
+    dry_run: bool, periodic_counters: dict[str, int] | None = None,
 ) -> tuple[str | None, str | None]:
-    """Select an unambiguous remote branch and fetch its exact ref, bypassing narrow refspecs."""
+    """Verify the exact branch and refresh missing or stale tracking refs."""
     choices = [local_branch]
     if default_branch not in {"", "UNKNOWN", local_branch}:
         choices.append(default_branch)
@@ -840,6 +891,8 @@ def _remote_tracking(
             choices.append(candidate)
     chosen = None
     for branch in choices:
+        if periodic_counters is not None:
+            periodic_counters["ref_probes"] += 1
         probe = run(["git", "ls-remote", "--exit-code", "--heads", remote_name, f"refs/heads/{branch}"], worktree, timeout=120)
         if probe.returncode == 0 and len(probe.stdout.split()) >= 2:
             chosen = branch
@@ -851,10 +904,25 @@ def _remote_tracking(
     ref = f"{remote_name}/{chosen}"
     if dry_run:
         return ref, None
-    fetch = run(["git", "fetch", "--no-tags", remote_name,
-                 f"+refs/heads/{chosen}:refs/remotes/{remote_name}/{chosen}"], worktree, timeout=120)
-    if fetch.returncode != 0:
-        return None, "fetch_failed"
+    # A push on a task branch changes the repository fingerprint too. Reuse
+    # only this invocation's unambiguous remote proof for the tracked branch.
+    # A forced reconcile still performs its full fetch.
+    same = False
+    lines = probe.stdout.splitlines()
+    if (periodic_counters is not None and chosen == local_branch and upstream.returncode == 0
+            and upstream.stdout.strip() == ref and len(lines) == 1):
+        sha, tab, name = lines[0].partition("\t")
+        if (tab and name == f"refs/heads/{chosen}" and re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", sha)):
+            local = run(["git", "--no-lazy-fetch", "rev-parse", "--revs-only", "HEAD^{commit}",
+                         f"refs/remotes/{ref}^{{commit}}", "--"], worktree, timeout=30)
+            same = local.returncode == 0 and local.stdout.splitlines() == [sha, sha]
+    if same:
+        periodic_counters["matching_fetches_skipped"] += 1
+    else:
+        fetch = run(["git", "fetch", "--no-tags", remote_name,
+                     f"+refs/heads/{chosen}:refs/remotes/{remote_name}/{chosen}"], worktree, timeout=120)
+        if fetch.returncode != 0:
+            return None, "fetch_failed"
     if not _tracking_ref_exists(worktree, remote_name, chosen):
         return None, "tracking_ref_missing_after_fetch"
     if chosen != local_branch:
@@ -1417,6 +1485,7 @@ def sync_changed_repo(
     repo: dict[str, str], projects_dir: Path, *, dry_run: bool,
     inventory_entry: dict[str, Any] | None = None,
     auto_commit_dirty: bool = False,
+    periodic_counters: dict[str, int] | None = None,
 ) -> tuple[str, dict[str, Any] | None]:
     if allowed_repo_key(str(repo.get("owner") or DEFAULT_OWNER), repo["name"]).lower() == MEGAVAULT_REPOSITORY.lower():
         # MegaVault SQLite is canonical data. Dirty state must be reconciled by
@@ -1473,6 +1542,7 @@ def sync_changed_repo(
     upstream_name, tracking_error = _remote_tracking(
         worktree, remote_name=remote_name, local_branch=branch_name,
         default_branch=repo.get("default_branch") or "UNKNOWN", dry_run=dry_run,
+        periodic_counters=periodic_counters,
     )
     if tracking_error:
         return "deferred", issue(entry, tracking_error)
@@ -1709,28 +1779,14 @@ def queue_merged_roadmap_completions() -> dict[str, Any]:
     return result
 
 
-SYSTEMD_RUNTIME_UNITS = (
-    "github-autosync.service",
-    "github-autosync.timer",
-    "github-autosync-watchdog.service",
-    "github-autosync-watchdog.timer",
-)
+SYSTEMD_RUNTIME_UNITS = systemd_runtime.UNITS
 
 
 def _systemd_runtime_needs_refresh(target_root: Path | None = None) -> bool:
-    source_root = Path(__file__).resolve().with_name("systemd")
-    target_root = target_root or (Path.home() / ".config" / "systemd" / "user")
-    for name in SYSTEMD_RUNTIME_UNITS:
-        source = source_root / name
-        target = target_root / name
-        if not source.is_file() or not target.is_file():
-            return True
-        try:
-            if source.read_bytes() != target.read_bytes():
-                return True
-        except OSError:
-            return True
-    return False
+    try:
+        return bool(systemd_runtime.changes(target_root or systemd_runtime.TARGET))
+    except OSError as exc:
+        raise AutosyncError("systemd_runtime_unreadable") from exc
 
 
 def bootstrap_repo_integrator_runtime() -> None:
@@ -1742,7 +1798,7 @@ def bootstrap_repo_integrator_runtime() -> None:
     installer = Path(__file__).resolve().with_name("install_systemd.py")
     if not installer.is_file():
         raise AutosyncError("systemd_runtime_installer_missing")
-    installed = run(["python3", str(installer)], timeout=120)
+    installed = run(["python3", str(installer), "--units-only"], timeout=120)
     if installed.returncode:
         raise AutosyncError("systemd_runtime_bootstrap_failed")
 
@@ -1803,6 +1859,9 @@ def command_run(args: argparse.Namespace) -> int:
         "updated": 0,
         "pushed": 0,
         "deployed": 0,
+        "runtime_unchanged": 0,
+        "ref_probes": 0,
+        "matching_fetches_skipped": 0,
         "audited_unchanged": 0,
         "skipped_unchanged": 0,
         "deferred": 0,
@@ -1983,6 +2042,8 @@ def command_run(args: argparse.Namespace) -> int:
                         )
                         counts["deferred"] += 1
                         continue
+                    if deploy_result == "runtime_unchanged":
+                        counts["runtime_unchanged"] += 1
                     if deploy_result == "deployed":
                         counts["deployed"] += 1
                         append_activity(
@@ -2003,6 +2064,7 @@ def command_run(args: argparse.Namespace) -> int:
                         dry_run=args.dry_run,
                         inventory_entry=inventory_entry,
                         auto_commit_dirty=auto_commit_dirty,
+                        periodic_counters=None if full_reconcile else counts,
                     )
                 except Exception as exc:
                     if not full_reconcile:
@@ -2091,6 +2153,8 @@ def command_run(args: argparse.Namespace) -> int:
                         )
                     )
                     counts["deferred"] += 1
+                elif deploy_result == "runtime_unchanged":
+                    counts["runtime_unchanged"] += 1
                 elif deploy_result == "deployed":
                     counts["deployed"] += 1
                     append_activity(

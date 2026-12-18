@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 from datetime import datetime, timezone
 import fcntl
 import hashlib
@@ -55,6 +56,7 @@ REPO_STATE_FILE = "repo-state.json"
 RUNTIME_DEPLOY_STATE_FILE = "runtime-deploy-state.json"
 ROADMAP_REPOSITORY = "gernalix/codex-roadmap"
 MEGAVAULT_REPOSITORY = "gernalix/MegaVault"
+CANONICAL_UPDATE_LOCK = Path.home() / ".local/state/megavault/canonical-update.lock"
 RUNTIME_DEPLOYERS: dict[str, tuple[str, ...]] = {
     "gernalix/workflowy-importer": ("python3", "deploy_runtime.py"),
 }
@@ -1331,6 +1333,22 @@ def audit_worktree(
     return [], False
 
 
+def _reserve_checkout(locks: ExitStack, repo_key: str) -> bool:
+    """Share repo-task's lock and the existing MegaVault updater lock, without waiting."""
+    paths = [repo_single_writer.RepoLock(repo_key).path]
+    if repo_key.casefold() == MEGAVAULT_REPOSITORY.casefold():
+        paths.append(CANONICAL_UPDATE_LOCK)
+    for path in paths:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        handle = locks.enter_context(path.open("a"))
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            locks.close()
+            return False
+    return True
+
+
 def audit_inventory(
     inventory: list[dict[str, Any]], *, auto_push: bool, report_behind: bool, fetch_remote: bool = True,
 ) -> tuple[list[dict[str, Any]], int]:
@@ -1338,10 +1356,18 @@ def audit_inventory(
     pushed = 0
     for entry in inventory:
         try:
-            repo_issues, did_push = audit_worktree(
-                entry, auto_push=auto_push, report_behind=report_behind,
-                fetch_remote=fetch_remote,
-            )
+            with ExitStack() as locks:
+                remote = str(entry["remote_url"])
+                if has_separate_writer(remote):
+                    continue
+                key = normalize_remote(remote).removeprefix("https://github.com/")
+                if auto_push and not _reserve_checkout(locks, key):
+                    issues.append(issue(entry, "writer_busy"))
+                    continue
+                repo_issues, did_push = audit_worktree(
+                    entry, auto_push=auto_push, report_behind=report_behind,
+                    fetch_remote=fetch_remote,
+                )
         except Exception as exc:
             repo_issues, did_push = [issue(entry, "reconcile_error", type(exc).__name__)], False
         issues.extend(repo_issues)
@@ -1870,7 +1896,7 @@ def command_run(args: argparse.Namespace) -> int:
     activity_events = 0
     roadmap_finalization: dict[str, Any] = {"queued": 0, "deferred": 0, "prompt_ids": [], "failed": []}
     try:
-        with ExclusiveLock(state_dir / "autosync.lock"):
+        with ExclusiveLock(state_dir / "autosync.lock"), ExitStack() as checkout:
             # Task branches are integrated by repo-task finish on Fedora.
             writer = {"found": 0, "merged": 0, "deferred": 0, "results": []}
             raw_inventory = [
@@ -1920,6 +1946,7 @@ def command_run(args: argparse.Namespace) -> int:
                 current = inventory_by_remote.get(key)
                 if current is None or (current.get("project_id") is None and entry.get("project_id") is not None):
                     inventory_by_remote[key] = entry
+            busy = set()
             if full_reconcile and not args.dry_run:
                 for repo in repos:
                     inventory_entry = inventory_by_remote.get(normalize_remote(repo["url"]))
@@ -1931,13 +1958,17 @@ def command_run(args: argparse.Namespace) -> int:
                     ):
                         continue
                     try:
-                        if is_independent_canonical_writer_repo(args.owner, repo["name"]):
-                            repo_single_writer.remove_guard(worktree)
-                            continue
-                        repo_single_writer.ensure_guard(
-                            worktree,
-                            repo.get("default_branch") if repo.get("default_branch") not in {None, "", "UNKNOWN"} else None,
-                        )
+                        with ExitStack() as guard:
+                            if not _reserve_checkout(guard, allowed_repo_key(args.owner, repo["name"])):
+                                busy.add(repo["name"])
+                                continue
+                            if is_independent_canonical_writer_repo(args.owner, repo["name"]):
+                                repo_single_writer.remove_guard(worktree)
+                                continue
+                            repo_single_writer.ensure_guard(
+                                worktree,
+                                repo.get("default_branch") if repo.get("default_branch") not in {None, "", "UNKNOWN"} else None,
+                            )
                     except Exception as exc:
                         issues.append(
                             issue(
@@ -1965,19 +1996,28 @@ def command_run(args: argparse.Namespace) -> int:
             deployed_state = load_runtime_deploy_state(state_dir)
             next_deployed_state = dict(deployed_state)
             for repo in repos:
+                # Release the previous checkout also on a fast-path continue.
+                # Keep the new lease through deploy and activity recording.
+                checkout.close()
                 fingerprint = repo_fingerprint(repo)
                 previous = old_state.get(repo["name"])
                 inventory_entry = inventory_by_remote.get(normalize_remote(repo["url"]))
                 worktree = Path(str(inventory_entry["worktree"])) if inventory_entry else projects_dir / repo["name"]
-                local_dirty = False
-                if not full_reconcile and auto_commit_dirty and previous == fingerprint and worktree.exists():
-                    local_status = run(["git", "status", "--porcelain"], worktree, timeout=30)
-                    local_dirty = local_status.returncode == 0 and bool(local_status.stdout.strip())
+                if repo["name"] in busy or (not args.dry_run and not _reserve_checkout(
+                        checkout, allowed_repo_key(args.owner, repo["name"]))):
+                    busy.add(repo["name"])
+                    issues.append(issue(inventory_entry or {"slug": repo["name"]}, "writer_busy"))
+                    counts["deferred"] += 1
+                    continue
                 if is_independent_canonical_writer_repo(args.owner, repo["name"]):
                     counts["skipped_unchanged"] += 1
                     if not args.dry_run:
                         next_state[repo["name"]] = fingerprint
                     continue
+                local_dirty = False
+                if not full_reconcile and auto_commit_dirty and previous == fingerprint and worktree.exists():
+                    local_status = run(["git", "status", "--porcelain"], worktree, timeout=30)
+                    local_dirty = local_status.returncode == 0 and bool(local_status.stdout.strip())
                 if (
                     not full_reconcile
                     and previous == fingerprint
@@ -2171,6 +2211,7 @@ def command_run(args: argparse.Namespace) -> int:
                 if not args.dry_run:
                     next_state[repo["name"]] = fingerprint
 
+            checkout.close()  # Registration takes the repo-task lock independently.
             if not args.dry_run:
                 live_names = {repo["name"] for repo in repos}
                 next_state = {name: value for name, value in next_state.items() if name in live_names}
@@ -2189,14 +2230,22 @@ def command_run(args: argparse.Namespace) -> int:
                 if (megavault / "megavault.sqlite").is_file()
                 else {}
             )
+            # Registration writes to MegaVault even for another repository.
+            # Leave it for the next run when that destination itself is busy.
+            registry_busy = any(allowed_repo_key(args.owner, name).casefold() == MEGAVAULT_REPOSITORY.casefold()
+                                for name in busy) or any(
+                item["kind"] == "writer_busy" and str(item["repo"]).casefold() == "megavault"
+                for item in local_issues
+            )
+            available = [] if registry_busy else [repo for repo in repos if repo["name"] not in busy]
             source_registration = link_runtime_sources_in_megavault(
                 megavault,
                 projects_dir,
-                repos,
+                available,
                 runtime_sources,
                 dry_run=args.dry_run,
             )
-            missing_reg = [repo for repo in repos if normalize_remote(repo["url"]) not in registered]
+            missing_reg = [repo for repo in available if normalize_remote(repo["url"]) not in registered]
             registration = register_in_megavault(
                 megavault,
                 projects_dir,

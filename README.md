@@ -88,6 +88,16 @@ Repositories whose canonical branch is intentionally owned by a dedicated local 
 
 These publisher repositories also stay outside the fallback worktree audit when scoped GitHub discovery omits them. `gernalix/PersonalHub` uses its explicit local workflow and is excluded from both periodic sync and `github-reconcile`.
 
+The scheduled and manual writers try the existing `repo-task` lock for one
+checkout at a time. For MegaVault they also try the lock shared by the
+canonical updater and database writers. If another writer owns either lock,
+the affected checkout is reported as `writer_busy`, its previous fingerprint
+and deployment receipt are preserved, and other repositories can continue.
+A busy MegaVault destination defers new registrations too. Locks cover the
+local audit, reconciliation and runtime deployment. They are released before
+any independent registration task acquires its own lock. The hourly calendar
+avoids typical inventory windows. The locks handle changes in timing.
+
 Optional forms:
 
 ```bash

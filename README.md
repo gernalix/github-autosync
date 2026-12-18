@@ -389,6 +389,12 @@ process-scoped configuration. If retrieval fails, the helper returns Git's
 defined in the [Git credential protocol](https://git-scm.com/docs/gitcredentials#_custom_helpers).
 Existing SSH authentication remains separate.
 
+Git only needs the provider for the `get` operation. The stateless helper
+discards `store` and `erase` input locally. It never writes credentials back
+to the vault, never runs the token reader for these notifications and still
+stops on a failed lookup. This rule also applies before a future provider
+change.
+
 For regular HTTPS Git operations, generate the service's credential helper
 using `git_credential_helper(reference)` with the same vault reference, and
 install it in that service's unit-local Git configuration. Verify both the

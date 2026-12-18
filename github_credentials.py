@@ -35,5 +35,7 @@ def git_credential_helper(reference: str | None = None) -> str:
                           *runtime_command(reference), 'gh', 'auth', 'git-credential'])
     # Git's quit=true protocol stops other helpers and interactive prompting.
     # https://git-scm.com/docs/gitcredentials#_custom_helpers
-    return ('!f() { ' + command + ' "$@" || { '
+    # Only get needs a token. Drain the other two operations locally.
+    return ('!f() { case "${1-}" in get) ;; store|erase) /usr/bin/cat >/dev/null; '
+            'return 0 ;; *) return 1 ;; esac; ' + command + ' "$@" || { '
             '[ "${1-}" != get ] || printf "quit=true\\n\\n"; return 1; }; }; f')

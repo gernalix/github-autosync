@@ -11,6 +11,24 @@ import repo_single_writer
 
 
 class GitHubCredentialBoundaryTests(unittest.TestCase):
+    def test_only_lookup_reads_the_provider(self):
+        env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull,
+                   GIT_TERMINAL_PROMPT="0", GIT_ALLOW_PROTOCOL="file")
+        helper = credentials.git_credential_helper()
+        command = ["git", "-c", "credential.helper=", "-c", "credential.helper=" + helper, "credential"]
+        for operation in ("approve", "reject", "fill", "approve", "reject"):
+            body = "protocol=https\nhost=github.com\n"
+            if operation != "fill":
+                body += "username=inert\npassword=demo-only\n"
+            result = subprocess.run(command + [operation], input=body + "\n", text=True,
+                                    cwd=self.root, env=env, capture_output=True, timeout=10)
+            self.assertEqual(result.returncode, 0)
+            self.assertFalse(result.stderr)
+            if operation != "fill":
+                self.assertFalse(result.stdout)
+        self.assertEqual((self.root / "count").read_text(), "1")
+        self.assertFalse((self.root / "askpass-called").exists())
+
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup)
         self.root=Path(self.temp.name)

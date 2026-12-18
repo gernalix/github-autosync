@@ -18,7 +18,10 @@ architecture:
   summary: >-
     github_autosync.py orchestrates allowlisted synchronization through autosync_core.py.
     A final bounded inventory read can follow two temporary transport failures
-    before periodic reconciliation starts. Repository operations run once.
+    before hourly reconciliation starts. Access denials and rate limits stop
+    scheduled discovery. An exact live branch match with HEAD and the tracking
+    ref can avoid a second Git round trip. Workflowy compares deployed runtime
+    inputs directly. A local watchdog repairs verified scheduling faults only.
     repo_single_writer.py creates isolated task branches, publishes durable Git checkpoints
     and integrates locally on Fedora after validating the exact candidate.
     activity_journal.py owns append-only event normalization and cursor persistence.
@@ -36,6 +39,7 @@ architecture:
   important_paths:
   - github_credentials.py
   - private_bootstrap.py
+  - systemd_runtime.py
   - systemd
   - tests
   - README.md
@@ -190,8 +194,8 @@ safety:
   - Runtime state and activity logs live outside Git and must not be reset or replaced
     during repository work.
   recovery:
-  - Inspect the installed units and journal, then use runtime_watchdog.py or the documented
-    watchdog timer to recover a clean fast-forwardable installation.
+  - Inspect local units and journal. The watchdog only repairs verified local faults
+    from a clean current checkout. See README for scoped unit installation and rollback.
   - Keep task worktrees and checkpoints when integration is deferred; never resolve
     divergence by resetting or force-pushing.
 acceptance:
@@ -203,7 +207,7 @@ references:
   c2: Historical-only schema name; no C2/C3 dispatch or lifecycle writes.
   megavault: /home/daniele/MegaVault/megavault.sqlite
 freshness:
-  reviewed_commit: b0a80e9b1dabfdc8016194bfd19eee4852cdd48f
+  reviewed_commit: f992626d93771cbdf47ee8132f4fe31942e1f075
   watch_paths:
   - github_credentials.py
   - private_bootstrap.py
@@ -217,6 +221,7 @@ freshness:
   - retired_git_sources.py
   - repo_integrator.py
   - runtime_watchdog.py
+  - systemd_runtime.py
   - install_systemd.py
   - systemd
   - tests

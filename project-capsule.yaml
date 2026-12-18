@@ -176,6 +176,7 @@ safety:
   invariants:
   - Only allowlisted repositories are periodically synchronized; inactive sources are excluded in both mutation modes.
   - Canonical branches remain protected; repo-task finish validates and serializes local integration.
+  - Reconciliation defers a busy repo-task checkout or MegaVault updater without advancing its receipt.
   - Opt-in audit reads cached local Git evidence without network, repair, deployment or writeback.
   - C3 is a frozen archive; no active Git operation depends on its runtime.
   - Git recovery preserves dirty or divergent user work.
@@ -207,7 +208,7 @@ references:
   c2: Historical-only schema name; no C2/C3 dispatch or lifecycle writes.
   megavault: /home/daniele/MegaVault/megavault.sqlite
 freshness:
-  reviewed_commit: f992626d93771cbdf47ee8132f4fe31942e1f075
+  reviewed_commit: 1673f78bdac88137c8deb6d48fc76c9283d5bfad
   watch_paths:
   - github_credentials.py
   - private_bootstrap.py

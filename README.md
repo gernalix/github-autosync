@@ -298,9 +298,15 @@ ambiguous state or uncertain checkout blocks repairs. The watchdog and
 installer share the same local lock. The ordinary bootstrap uses the same
 file comparison and only requests a scoped refresh on drift.
 
-Missing or stale managed files are restored selectively. Only changed files
-or reported manager drift need a reload. A disabled or stopped primary timer
-can be restored and verified. A timer missing its next tick is rearmed.
+Missing or stale managed files are restored selectively. The watchdog reloads
+the manager after this repair or when an installed definition is still missing
+from the manager, with a pending reload only on missing units. For loaded units,
+`NeedDaemonReload=yes` alone can mean that another writer has staged a
+drop-in. A healthy check reports `reload-pending` and leaves activation to
+that writer. A simultaneous fault that requires a start or restart is reported
+as blocked until the writer reloads. The next local check resumes recovery.
+A disabled or stopped primary timer can be restored and verified. A timer
+missing its next tick is rearmed.
 An abnormal process termination or a missed run older than 69 minutes may
 cause one nonblocking start after a second state check. Attempts are limited
 to one per hour and suppressed on an active or imminent run. An exit-code

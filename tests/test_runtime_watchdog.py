@@ -43,7 +43,10 @@ class RuntimeWatchdogTests(unittest.TestCase):
             stdout = "\n\n".join("\n".join(f"{k}={v}" for k, v in d.items())
                                  for d in (self.timer, self.job)) + "\n"
         elif action == ["daemon-reload"]:
-            self.timer["NeedDaemonReload"] = "no"
+            for unit in (self.timer, self.job):
+                unit["NeedDaemonReload"] = "no"
+                if unit.get("LoadState") == "not-found":
+                    unit["LoadState"] = "loaded"
         elif action in (["enable", "--now", watchdog.TIMER], ["start", watchdog.TIMER],
                         ["restart", watchdog.TIMER]):
             self.timer.update(ActiveState="active", UnitFileState="enabled", NextElapseUSecRealtime="@103000")
@@ -92,11 +95,60 @@ class RuntimeWatchdogTests(unittest.TestCase):
         self.assertEqual(watchdog.repair()["actions"], ["restore-units", "reload"])
         self.assertEqual([x[0] for x in self.calls], ["daemon-reload", "show"])
 
-    def test_only_reload_if_the_manager_reports_drift(self):
-        self.timer["NeedDaemonReload"] = "yes"
-        self.assertEqual(watchdog.repair()["actions"], ["reload"])
+    def test_pending_dropin_leaves_the_coordinated_reload_to_its_writer(self):
+        for unit in (self.timer, self.job):
+            with mock.patch.dict(unit, NeedDaemonReload="yes"):
+                for _ in range(2):
+                    result = watchdog.repair()
+                    self.assertEqual((result["status"], result["reason"], result["actions"]),
+                                     ("ok", "reload-pending", []))
+        self.assertEqual(watchdog.repair()["reason"], "healthy")
+        self.assertEqual([cmd[0] for cmd in self.calls], ["show"] * 5)
+        self.inspect.assert_not_called()
         self.refresh.assert_not_called()
-        self.assertEqual(watchdog.repair()["actions"], [])
+
+    def test_pending_dropin_does_not_hide_faults_or_start_with_unreviewed_settings(self):
+        for unit, fault in ((self.timer, dict(ActiveState="failed")),
+                            (self.timer, dict(NextElapseUSecRealtime="")),
+                            (self.timer, dict(UnitFileState="masked")),
+                            (self.job, dict(LoadState="error")),
+                            (self.job, dict(ActiveState="failed", Result="timeout")),
+                            (self.job, dict(ExecMainExitTimestamp="@90000"))):
+            with (self.subTest(fault=fault), mock.patch.dict(self.job, NeedDaemonReload="yes"),
+                  mock.patch.dict(unit, fault)):
+                result = watchdog.repair()
+                self.assertEqual((result["status"], result["actions"]), ("blocked", []))
+        self.assertTrue(all(c[0] == "show" for c in self.calls))
+        self.job.update(ActiveState="failed", Result="timeout")
+        self.assertEqual(watchdog.repair()["actions"], ["start-service"])
+
+    def test_lost_manager_definition_after_an_interrupted_repair(self):
+        self.job.update(LoadState="not-found", NeedDaemonReload="yes")
+        self.assertEqual(watchdog.repair()["actions"], ["reload"])
+        self.assertEqual([cmd[0] for cmd in self.calls], ["show", "daemon-reload", "show"])
+        self.inspect.assert_called_once()
+        self.refresh.assert_not_called()
+
+    def test_missing_definition_and_separate_staged_change_block_repair(self):
+        self.job.update(LoadState="not-found", NeedDaemonReload="yes")
+        for value in ("yes", "unknown", ""):
+            with mock.patch.dict(self.timer, NeedDaemonReload=value):
+                result = watchdog.repair()
+                self.assertEqual((result["status"], result["actions"]), ("blocked", []))
+        self.inspect.assert_not_called()
+        self.assertEqual([cmd[0] for cmd in self.calls], ["show"] * 3)
+
+    def test_new_dropin_during_recovery_suppresses_the_request(self):
+        self.job.update(ActiveState="failed", Result="timeout")
+
+        def staged(*args):
+            self.job["NeedDaemonReload"] = "yes"
+            return {"status": "current"}
+
+        self.inspect.side_effect = staged
+        self.assertEqual(watchdog.repair()["reason"], "state-changed")
+        self.assertEqual([cmd[0] for cmd in self.calls], ["show", "show"])
+        self.assertEqual(list(self.root.iterdir()), [])
 
     def test_exit_failure_cannot_create_a_provider_retry_loop(self):
         self.job.update(ActiveState="failed", Result="exit-code", ExecMainExitTimestamp="@90000")

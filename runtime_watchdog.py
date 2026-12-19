@@ -87,7 +87,8 @@ def _recover_service(reason: str, now: int, last_exit: int) -> str:
     _require_checkout()
     # Do not race a regular run or a fresh successful exit.
     timer, unit = _snapshot()
-    if (timer.get("ActiveState") != "active" or unit.get("ActiveState") not in {"inactive", "failed"}
+    if (any(v.get("NeedDaemonReload") != "no" for v in (timer, unit))
+            or timer.get("ActiveState") != "active" or unit.get("ActiveState") not in {"inactive", "failed"}
             or _epoch(timer, "NextElapseUSecRealtime") - now < 120
             or _epoch(unit, "ExecMainExitTimestamp") != last_exit):
         return "state-changed"
@@ -113,12 +114,19 @@ def _local_check(actions: list[str]) -> str:
             _manager("daemon-reload")
             actions.append("reload")
     timer, service = _snapshot()
-    if any(v.get("NeedDaemonReload") == "yes" for v in (timer, service)) and "reload" not in actions:
+    # A previous repair may have restored a missing file just before exiting.
+    # A staged drop-in alone also sets NeedDaemonReload. Its writer owns activation.
+    states = {(v.get("LoadState"), v.get("NeedDaemonReload")) for v in (timer, service)}
+    if ("reload" not in actions and ("not-found", "yes") in states
+            and states <= {("loaded", "no"), ("not-found", "yes")}):
         _require_checkout()
         _manager("daemon-reload")
         actions.append("reload")
         timer, service = _snapshot()
-    if (any(v.get("LoadState") != "loaded" or v.get("NeedDaemonReload") != "no" for v in (timer, service))
+    pending = any(v.get("NeedDaemonReload") == "yes" for v in (timer, service))
+    if ((pending and "reload" in actions)
+            or any(v.get("LoadState") != "loaded" or v.get("NeedDaemonReload") not in {"no", "yes"}
+                   for v in (timer, service))
             or timer.get("Triggers") != SERVICE or service.get("Type") != "oneshot"):
         raise RuntimeError("unexpected-unit-definition")
     enabled = timer.get("UnitFileState")
@@ -130,6 +138,8 @@ def _local_check(actions: list[str]) -> str:
     if state not in {"active", "inactive", "failed"}:
         raise RuntimeError("unknown-timer-state")
     if enabled == "disabled" or state != "active":
+        if pending:
+            raise RuntimeError("timer-recovery-awaiting-reload")
         _require_checkout()
         if enabled == "disabled":
             _manager("enable", "--now", TIMER)
@@ -150,6 +160,8 @@ def _local_check(actions: list[str]) -> str:
     now = int(time.time())
     due = _epoch(timer, "NextElapseUSecRealtime")
     if not due or due < now - 60:
+        if pending:
+            raise RuntimeError("timer-recovery-awaiting-reload")
         _require_checkout()
         _manager("restart", TIMER)
         actions.append("rearm-timer")
@@ -174,8 +186,10 @@ def _local_check(actions: list[str]) -> str:
         if not reference:
             raise RuntimeError("no-local-time-reference")
         if now - reference <= STALE_AFTER or (trigger and now - trigger < 600):
-            return "healthy"
+            return "reload-pending" if pending else "healthy"
         reason = "recover-missed-run"
+    if pending:
+        raise RuntimeError("service-recovery-awaiting-reload")
     outcome = _recover_service(reason, now, last_exit)
     if outcome == reason:
         actions.append("start-service")

@@ -114,7 +114,8 @@ class ReconcileRuntimeTests(unittest.TestCase):
         transient = subprocess.CompletedProcess([], 1, "", "error connecting to api.github.com")
         for message, expected in (
             ("HTTP 429: retry later", "rate_limit"), ("HTTP 403: rate limit", "rate_limit"),
-            ("HTTP 401: bad credentials", "access"), ("bws-credential: i/o timeout", "access"),
+            ("HTTP 401: bad credentials", "access"), ("op-credential: i/o timeout", "access"),
+            ("1Password i/o timeout", "access"),
             ("TLS certificate problem", "access"), ("cancelled", "command"), ("", "invalid_response"),
         ):
             failure = subprocess.CompletedProcess([], 1 if message else 0, "not json", message)

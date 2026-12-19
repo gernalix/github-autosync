@@ -161,7 +161,7 @@ def _check_listing(result: subprocess.CompletedProcess[str]) -> None:
         raise _ListingReadError("rate_limit")
     if any(term in message for term in ("http 401", "http 403", "forbidden", "permission denied",
                                          "unauthorized", "credential", "token", "authentication",
-                                         "gh auth", "bitwarden", "bws-", "certificate")):
+                                         "gh auth", "1password", "op-credential", "certificate")):
         raise _ListingReadError("access")
     if result.returncode == 1 and any(term in message for term in (
         "connection reset by peer", "i/o timeout", "context deadline exceeded", "tls handshake timeout",

@@ -433,42 +433,45 @@ without this callback retain their own authorization contract.
 Historical PR failure fingerprints remain readable but are no longer consumed by an automatic PR integrator. Current local tests and canonical Git refs determine the result.
 
 
-### GitHub credentials from Bitwarden
+### GitHub credentials from 1Password
 
-GitHub CLI subprocesses in the synchronizer and task writer fetch
-`GITHUB_TOKEN` through the Fedora `bws-credential` runtime on every invocation.
-Set `BWS_GITHUB_REFERENCE` in the consumer's service to select a dedicated vault
-entry. This also selects the credential for the private-bootstrap helper.
-Standalone invocations without a selection use `FEDORA_GITHUB_ENV`. Only
-`gh` receives the credential as `GH_TOKEN`; the parent
-worker does not receive the fetched environment value. Other commands launched
-directly by the worker keep their own environment.
-Inherited GitHub tokens are excluded for these calls, and vault errors do not
-fall back to native `gh` authentication. The private-bootstrap Git credential
-helper uses the same runtime through Git's private credential protocol, with
-process-scoped configuration. If retrieval fails, the helper returns Git's
-`quit=true` response to prevent other helpers and interactive prompts, as
-defined in the [Git credential protocol](https://git-scm.com/docs/gitcredentials#_custom_helpers).
-Existing SSH authentication remains separate.
+The synchronizer and the task writer run GitHub CLI through the Fedora user
+reader `~/.local/bin/op-credential`. Each call requests only `GITHUB_TOKEN`
+from `FEDORA_GITHUB_ENV` as `GH_TOKEN` for `/usr/bin/gh`. The reader owns
+protected reuse and refresh. Neither the worker nor its repository stores
+a copy. The scoped environment removes inherited tokens, session variables
+and debug flags. CLI calls target github.com and its API. An access error
+ends the listing without a second provider or a transport retry.
 
-Git only needs the provider for the `get` operation. The stateless helper
-discards `store` and `erase` input locally. It never writes credentials back
-to the vault, never runs the token reader for these notifications and still
-stops on a failed lookup. This rule also applies before a future provider
-change.
+For a service with a dedicated profile, use its assigned reference as
+`OP_GITHUB_REFERENCE`. Use the same reference for CLI, private bootstrap and
+regular HTTPS. For the default profile, review the unit configuration from
+the canonical checkout without requesting a credential.
 
-For regular HTTPS Git operations, generate the service's credential helper
-using `git_credential_helper(reference)` with the same vault reference, and
-install it in that service's unit-local Git configuration. Verify both the
-GitHub CLI and Git credential paths before switching the service.
+```bash
+python3 -B -c 'from github_credentials import service_git_dropin; print(service_git_dropin(), end="")'
+```
 
-The Fedora runtime must be configured and its desktop Secret Service unlocked.
-No token renewal/revocation at GitHub is performed by this boundary. The initial
-token can be shared with native tools: coordinate provider changes and update
-the vault before relying on subsequent calls. This does not alter the managed
-repository allowlist, integration/approval gates, Git reference authorization,
-or the user's personal `gh` command.
+`service_git_dropin(reference)` renders a service-local drop-in. Install it
+as `90-1password-git.conf` only after verifying the reader on the target.
+Preserve scheduling and resource overrides, and any consumer-specific
+request filters. The unit installer leaves these drop-ins in place.
+`git_credential_helper(reference)` returns only the helper for callers with
+their own configuration. Git passes requests over its private
+[credential protocol](https://git-scm.com/docs/gitcredentials#_custom_helpers).
+Only `get` for HTTPS on github.com invokes the reader. The helper discards
+`store` and `erase` locally. A rejected or failed lookup returns `quit=true`.
+Interactive prompts are disabled. User Git configuration, SSH, personal CLI
+commands, allowlists and integration protections retain their own policies.
 
+Before switching, preserve each previous drop-in outside the active suffix.
+Keep both services idle during replacement and coordinate one user manager
+reload. Verify the parsed settings without printing credentials, the next
+ordinary sync, its local watchdog and the freshness monitor. Keep the retired
+integrator inactive. To recover, restore the matching reviewed source and
+drop-ins together only if their reader still works. Otherwise leave the
+operation blocked and repair the assigned reader. Never activate a fallback,
+manually replay a sync just for testing or expose a token in logs.
 
 ### Explicit retired Codex Roadmap source preservation
 

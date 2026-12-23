@@ -1,8 +1,9 @@
 name: CI
 
 on:
+  workflow_dispatch:
   push:
-    branches: [main, task/P118-host-aware-source, task/P118-remote-only-source]
+    branches: [main]
     paths-ignore:
       - '**/*.md'
   pull_request:
@@ -18,19 +19,12 @@ concurrency:
 
 jobs:
   test:
-    runs-on: >-
-      ${{
-        github.repository == 'gernalix/github-autosync' &&
-        (github.ref == 'refs/heads/task/P118-host-aware-source' || github.head_ref == 'task/P118-host-aware-source') &&
-        'p118-github-autosync-source' ||
-        github.repository == 'gernalix/github-autosync' &&
-        (github.ref == 'refs/heads/task/P118-remote-only-source' || github.head_ref == 'task/P118-remote-only-source') &&
-        'p118-github-autosync-remote-only' ||
-        'ubuntu-latest'
-      }}
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'

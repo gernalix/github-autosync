@@ -214,6 +214,7 @@ references:
 freshness:
   reviewed_commit: 7d40a567a6ec44fc52f2820e29b1370834a67340
   watch_paths:
+  - .github/workflows
   - github_credentials.py
   - private_bootstrap.py
   - README.md
@@ -250,6 +251,7 @@ change_verification:
   commands: [test_targeted]
 - paths:
   - '*.py'
+  - .github/workflows/**
   - tests/*
   - systemd/**
   - docs/**

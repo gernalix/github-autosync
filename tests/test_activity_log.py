@@ -2,42 +2,12 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-import subprocess
+import activity_archive
 import tempfile
 import unittest
 from unittest import mock
 
 import github_autosync as autosync
-
-
-def git(cmd: list[str], cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["git", *cmd],
-        cwd=cwd,
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=False,
-    )
-
-
-def make_data_remote(root: Path) -> Path:
-    bare = root / "activity-data.git"
-    seed = root / "seed"
-    if git(["init", "--bare", str(bare)]).returncode != 0:
-        raise AssertionError("failed to initialize bare data repo")
-    if git(["clone", str(bare), str(seed)]).returncode != 0:
-        raise AssertionError("failed to clone seed repo")
-    git(["config", "user.email", "test@example.invalid"], seed)
-    git(["config", "user.name", "Test"], seed)
-    (seed / "README.md").write_text("# data\n", encoding="utf-8")
-    git(["add", "README.md"], seed)
-    if git(["commit", "-m", "init"], seed).returncode != 0:
-        raise AssertionError("failed to commit seed")
-    git(["branch", "-M", "main"], seed)
-    if git(["push", "-u", "origin", "main"], seed).returncode != 0:
-        raise AssertionError("failed to push seed")
-    return bare
 
 
 class ActivityLogTests(unittest.TestCase):
@@ -79,12 +49,11 @@ class ActivityLogTests(unittest.TestCase):
             self.assertEqual(["clone", "pull", "push"], [row["action"] for row in rows])
 
 
-    def test_private_data_mirror_shards_daily_and_retries_idempotently(self) -> None:
+    def test_local_versions_retain_both_days_and_replay_idempotently(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             state = root / "state"
             state.mkdir()
-            bare = make_data_remote(root)
 
             events = [
                 {
@@ -115,28 +84,19 @@ class ActivityLogTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            with mock.patch.object(autosync, "ACTIVITY_DATA_REMOTE", str(bare)):
-                self.assertEqual("pushed:2", autosync.mirror_pending_activity(state, enabled=True))
-                checkout = state / autosync.ACTIVITY_DATA_CHECKOUT_DIR
-                day_one = checkout / "activity/2026/09/2026-09-17.jsonl"
-                day_two = checkout / "activity/2026/09/2026-09-18.jsonl"
-                self.assertTrue(day_one.is_file())
-                self.assertTrue(day_two.is_file())
-                self.assertEqual("event-a", json.loads(day_one.read_text(encoding="utf-8"))["event_id"])
-                self.assertEqual("event-b", json.loads(day_two.read_text(encoding="utf-8"))["event_id"])
-                self.assertEqual("2", git(["rev-list", "--count", "HEAD"], checkout).stdout.strip())
-
+            (state / autosync.ACTIVITY_LOG_FILE).chmod(0o600)
+            with mock.patch.object(autosync, "run", side_effect=AssertionError("unexpected Git")):
+                self.assertEqual("archived:2", autosync.mirror_pending_activity(state, enabled=True))
                 self.assertEqual("unchanged", autosync.mirror_pending_activity(state, enabled=True))
+            with activity_archive.connect(state, readonly=True) as db:
+                rows = db.execute("SELECT event_id,substr(timestamp,1,10) FROM events ORDER BY timestamp").fetchall()
+                self.assertEqual(rows, [("event-a", "2026-09-17"), ("event-b", "2026-09-18")])
+                self.assertEqual(activity_archive.verify(db, state), 2)
+            self.assertFalse((state / autosync.ACTIVITY_DATA_STATE_FILE).exists())
 
-                # Simulate a crash after remote persistence but before the cursor was durable,
-                # plus an interrupted generated-file write in the service-owned checkout.
-                (state / autosync.ACTIVITY_DATA_STATE_FILE).unlink()
-                with day_two.open("a", encoding="utf-8") as handle:
-                    handle.write("{interrupted-write}\n")
-                self.assertEqual("reconciled:2", autosync.mirror_pending_activity(state, enabled=True))
-                self.assertEqual("2", git(["rev-list", "--count", "HEAD"], checkout).stdout.strip())
-                self.assertEqual(1, len(day_one.read_text(encoding="utf-8").splitlines()))
-                self.assertEqual(1, len(day_two.read_text(encoding="utf-8").splitlines()))
+    def test_both_legacy_data_repositories_are_excluded(self):
+        for name in ("github-autosync-data", "fedora-context-data"):
+            self.assertTrue(autosync.is_inactive_autosync_remote("https://github.com/gernalix/" + name))
 
     def test_legacy_activity_gets_stable_synthetic_event_id(self) -> None:
         legacy = {

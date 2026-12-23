@@ -19,13 +19,14 @@ concurrency:
 
 jobs:
   test:
+    if: github.event.repository.visibility == 'public'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
           python-version: '3.12'
       - name: Run tests
@@ -33,4 +34,4 @@ jobs:
           PYTHONDONTWRITEBYTECODE: '1'
         run: python -m unittest discover -s tests -v
       - name: Compile Python
-        run: python -m py_compile autosync_core.py github_autosync.py repo_single_writer.py repo_integrator.py runtime_watchdog.py install_global_command.py install_systemd.py
+        run: python -m py_compile activity_archive.py activity_journal.py autosync_core.py github_autosync.py repo_single_writer.py repo_integrator.py runtime_watchdog.py install_global_command.py install_systemd.py

@@ -11,7 +11,7 @@ scope:
   - Project Git/GitHub owns backlog; local task-state exists only during execution.
   - Periodic mutation is allowlisted; explicit manual reconciliation has a broader scope but never includes inactive sources.
 repository:
-  canonical_workdir: /home/daniele/projects/github-autosync
+  canonical_workdir: ~/projects/github-autosync
   branch_policy: main is canonical and protected; make changes in isolated task/*
     worktrees and integrate locally with repo-task finish.
 architecture:
@@ -24,7 +24,7 @@ architecture:
     inputs directly. A local watchdog repairs verified scheduling faults only.
     repo_single_writer.py creates isolated task branches, publishes durable Git checkpoints
     and integrates locally on Fedora after validating the exact candidate.
-    activity_journal.py owns append-only event normalization and cursor persistence.
+    activity_journal.py owns append-only event normalization. activity_archive.py stores events in private SQLite.
     repo_integrator.py retains historical PR support; its timer is retired. Audit mode
     observes eligible repositories without synchronizing them. A busy canonical checkout can
     defer integration while the task checkpoint remains available. command_catalog_bridge.py
@@ -44,6 +44,7 @@ architecture:
   - tests
   - README.md
   - activity_journal.py
+  - activity_archive.py
   - command_catalog_bridge.py
   - autosync_errors.py
   - repo_gc.py
@@ -53,7 +54,7 @@ dependencies:
   purpose: Canonical project and repository registry and external runtime state inventory.
 data:
   schema: No application database lives in this repository. Runtime state is external
-    JSON; the mutation activity ledger is external JSONL under /home/daniele/.local/state/codex-github-autosync.
+    JSON; the mutation activity ledger is external JSONL under ~/.local/state/codex-github-autosync.
   migrations: Not applicable; there is no repository-local database schema.
 runtime:
   services:
@@ -113,9 +114,6 @@ commands:
     - --ro-bind
     - .
     - /tmp/work
-    - --ro-bind
-    - /home/daniele/.local/lib/python3.14/site-packages
-    - /home/daniele/.local/lib/python3.14/site-packages
     - --chdir
     - /tmp/work
     - --clearenv
@@ -127,7 +125,7 @@ commands:
     - /tmp
     - --setenv
     - PYTHONPATH
-    - /tmp/work:/tmp/work/src:/home/daniele/.local/lib/python3.14/site-packages
+    - /tmp/work:/tmp/work/src
     - --setenv
     - PYTHONDONTWRITEBYTECODE
     - '1'
@@ -155,25 +153,14 @@ commands:
       verification uses only fixture-based unit tests.
   verify:
     fast:
-      argv:
-      - python3
-      - /home/daniele/projects/codex-roadmap/tools/project_capsule.py
-      - --repo
-      - .
-      - --mode
-      - FAST
+      argv: [bash, -ec, 'exec python3 -B "$HOME/.local/share/codex-roadmap/source/tools/project_capsule.py" --repo . --mode FAST']
       cwd: .
     full:
-      argv:
-      - python3
-      - /home/daniele/projects/codex-roadmap/tools/project_capsule.py
-      - --repo
-      - .
-      - --mode
-      - FULL
+      argv: [bash, -ec, 'exec python3 -B "$HOME/.local/share/codex-roadmap/source/tools/project_capsule.py" --repo . --mode FULL']
       cwd: .
 safety:
   invariants:
+  - The private ledger and historical data repositories must never be published.
   - Only allowlisted repositories are periodically synchronized; inactive sources are excluded in both mutation modes.
   - Canonical branches remain protected; repo-task finish validates and serializes local integration.
   - Reconciliation defers a busy repo-task checkout or MegaVault updater without advancing its receipt.
@@ -210,7 +197,7 @@ acceptance:
   completion.
 references:
   c2: Historical-only schema name; no C2/C3 dispatch or lifecycle writes.
-  megavault: /home/daniele/MegaVault/megavault.sqlite
+  megavault: ~/MegaVault/megavault.sqlite
 freshness:
   reviewed_commit: 9f4442c70dbe395c580e11e2917684d33ce4a408
   watch_paths:
@@ -232,6 +219,7 @@ freshness:
   - systemd
   - tests
   - activity_journal.py
+  - activity_archive.py
   - command_catalog_bridge.py
   - autosync_errors.py
   - repo_gc.py

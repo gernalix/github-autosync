@@ -6,12 +6,12 @@ After=network-online.target
 [Service]
 Type=oneshot
 Environment=PYTHONUNBUFFERED=1
-WorkingDirectory=/home/daniele/projects/github-autosync
-ExecStart=/usr/bin/python3 /home/daniele/projects/github-autosync/repo_integrator.py --owner gernalix --json
+WorkingDirectory=%h/projects/github-autosync
+ExecStart=/usr/bin/python3 %h/projects/github-autosync/repo_integrator.py --owner gernalix --json
 TimeoutStartSec=10min
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=full
-ReadWritePaths=/home/daniele/.local/state/codex-github-autosync /home/daniele/.local/share/codex-github-autosync /home/daniele/projects /home/daniele/MegaVault
+ReadWritePaths=%h/.local/state/codex-github-autosync %h/.local/share/codex-github-autosync %h/projects %h/MegaVault
 StandardOutput=journal
 StandardError=journal

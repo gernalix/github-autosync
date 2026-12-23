@@ -77,7 +77,7 @@ class SafeGcTests(unittest.TestCase):
     def test_active_recovery_and_unintegrated_are_fail_closed(self):
         with patch.object(gc.sqlite3, "connect", side_effect=AssertionError("C3 database opened")):
             self.assertFalse(gc.c3_allows({"task_id":"123456", "roadmap_prompt_id":"123456"}))
-            self.assertFalse(gc.c3_allows({"task_id":"new", "worktree":"/home/daniele/.local/share/c3-symphony/workspaces/GH-4"}))
+            self.assertFalse(gc.c3_allows({"task_id":"new", "worktree":"/home/fixture/.local/share/c3-symphony/workspaces/GH-4"}))
             self.assertTrue(gc.c3_allows({"task_id":"new-project-issue", "worktree":"/tmp/project-task"}))
 
     def test_remote_only_merged_branch_is_collected_with_expected_tip(self):
@@ -772,7 +772,7 @@ class ReviewedArchiveTests(unittest.TestCase):
         proved={**basic,'pr_number':1,'integration_state':'merged','integrated_head':'a'*40,'merge_sha':'b'*40}
         self.assertTrue(gc.c3_allows(proved))
         self.assertFalse(gc.c3_allows({**proved,'roadmap_prompt_id':'123456'}))
-        self.assertFalse(gc.c3_allows({**proved,'worktree':'/home/daniele/.local/share/c3-symphony/legacy'}))
+        self.assertFalse(gc.c3_allows({**proved,'worktree':'/home/fixture/.local/share/c3-symphony/legacy'}))
 
     def test_stale_review_is_refused(self):
         with tempfile.TemporaryDirectory() as tmp:

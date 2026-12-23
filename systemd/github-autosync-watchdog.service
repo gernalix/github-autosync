@@ -4,14 +4,14 @@ Description=Check the local GitHub autosync timer and recover scheduling faults
 [Service]
 Type=oneshot
 Environment=PYTHONUNBUFFERED=1
-WorkingDirectory=/home/daniele/projects/github-autosync
-ExecStart=/usr/bin/python3 /home/daniele/projects/github-autosync/runtime_watchdog.py --repair
+WorkingDirectory=%h/projects/github-autosync
+ExecStart=/usr/bin/python3 %h/projects/github-autosync/runtime_watchdog.py --repair
 TimeoutStartSec=4min
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=full
 RestrictAddressFamilies=AF_UNIX
-ReadOnlyPaths=/home/daniele/projects/github-autosync
-ReadWritePaths=/home/daniele/.config/systemd/user /home/daniele/.local/state/codex-github-autosync
+ReadOnlyPaths=%h/projects/github-autosync
+ReadWritePaths=%h/.config/systemd/user %h/.local/state/codex-github-autosync
 StandardOutput=journal
 StandardError=journal

@@ -214,10 +214,10 @@ class ReconcileRuntimeTests(unittest.TestCase):
         service = (ROOT / "systemd/github-autosync.service").read_text()
         timer = (ROOT / "systemd/github-autosync.timer").read_text()
         self.assertIn(
-            "ExecStart=/usr/bin/python3 /home/daniele/projects/github-autosync/github_autosync.py run",
+            "ExecStart=/usr/bin/python3 %h/projects/github-autosync/github_autosync.py run",
             service,
         )
-        self.assertNotIn("ExecStart=/home/daniele/.local/bin/github-reconcile", service)
+        self.assertNotIn("ExecStart=%h/.local/bin/github-reconcile", service)
         self.assertIn("TimeoutStartSec=10min", service)
         self.assertEqual([x for x in timer.splitlines() if x.startswith("OnCalendar=")],
                          ["OnCalendar=*-*-* *:42:55"])

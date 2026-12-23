@@ -84,7 +84,10 @@ A no-change task finishes without empty
 commits or PRs. It uses a Git lock and an exact authorized canonical update,
 followed by a normal push and remote SHA readback.
 
-Repositories whose canonical branch is intentionally owned by a dedicated local service are excluded from the generic writer. Currently `gernalix/activity-watch-data` is owned by `activity-watch-uploader`, and `gernalix/codex-usage` is owned by the Fedora `codex-usage-publisher`: `github-reconcile` removes only its own generic reference hook (restoring any pre-existing hook) and leaves those checkouts untouched. This prevents the autosync writer from racing or blocking the service that is authoritative for each data repository.
+Historical data repositories are frozen. `activity-watch-data` and
+`codex-usage` retain their dedicated exclusions. `github-autosync-data`
+and `fedora-context-data` are excluded from manual reconciliation too.
+Their producers now write privately outside Git.
 
 These publisher repositories also stay outside the fallback worktree audit when scoped GitHub discovery omits them. `gernalix/PersonalHub` uses its explicit local workflow and is excluded from both periodic sync and `github-reconcile`.
 
@@ -104,9 +107,11 @@ Optional forms:
 github-reconcile --dry-run
 ```
 
-Historical private-bootstrap procedures previously depended on GitHub
-Actions checks and PRs. They are **retired**, not executable as the current
-workflow. No Actions runner or GitHub PR integrator may be re-enabled.
+Private bootstrap automation and the PR integrator remain retired. Prefer
+GitHub Actions for source checks on explicitly public repositories using
+standard free hosted runners, SHA-pinned dependencies and synthetic data.
+Keep Actions disabled for private repositories. Run only the remaining local
+checks and the serialized integration on Fedora.
 
 ### Project backlog and integration
 
@@ -118,11 +123,11 @@ local finish command does not mutate its lifecycle or start C3 workers.
 ## Responsibilities
 
 - start one paginated GitHub repository listing per ordinary run and immediately filter it to the managed allowlist;
-- persist a compact fingerprint only for managed repositories in `/home/daniele/.local/state/codex-github-autosync/repo-state.json`;
-- clone a missing managed repository into its MegaVault canonical worktree when one is registered, otherwise under `/home/daniele/projects/<repo>`;
+- persist a compact fingerprint only for managed repositories in `~/.local/state/codex-github-autosync/repo-state.json`;
+- clone a missing managed repository into its MegaVault canonical worktree when one is registered, otherwise under `~/projects/<repo>`;
 - fetch/update a managed repository when its GitHub metadata fingerprint changes;
 - perform a lightweight **local-only audit** even when the remote fingerprint is unchanged, so dirty worktrees and local commits are not hidden by the remote fast path;
-- protect canonical branches with a local reference guard and integrate isolated branches on Fedora only after local tests;
+- protect canonical branches with a local reference guard and integrate isolated branches on Fedora after the applicable checks;
 - recover a rejected clean push with one evidence-producing fetch, then retry or rebase-and-push only when the new relation makes that safe;
 - append every successful automatic repository mutation (`clone`, fast-forward `pull`, `push`) to a durable JSONL activity ledger;
 - skip network reconciliation for unchanged, clean, synchronized repositories;
@@ -194,7 +199,7 @@ An unchanged, clean, synchronized checkout is counted as `audited_unchanged` and
 
 For a managed repository selected as remotely changed:
 
-- **missing**: clone it directly into the canonical MegaVault worktree when known, otherwise `/home/daniele/projects/<repo>`;
+- **missing**: clone it directly into the canonical MegaVault worktree when known, otherwise `~/projects/<repo>`;
 - **clean + behind only**: fetch that repository and fast-forward with `git merge --ff-only @{u}`;
 - **clean + ahead only**: normal `git push`, never `--force`; if that push loses a remote race, fetch once, inspect the new relation, and perform at most one evidence-based recovery attempt;
 - **clean + push-race divergence**: rebase onto the freshly fetched upstream and retry once; on any rebase conflict, abort the rebase and defer instead of guessing;
@@ -224,46 +229,45 @@ Expected MegaVault conditions such as `deferred_dirty` and `deferred_not_synced`
 Successful automatic mutations are written outside every Git worktree to avoid recursive self-commits:
 
 ```text
-/home/daniele/.local/state/codex-github-autosync/activity.jsonl
+~/.local/state/codex-github-autosync/activity.jsonl
 ```
 
 Each JSONL row records the UTC timestamp, action, repository, branch, project ID when known, worktree, and a short detail. The ledger currently records `clone`, fast-forward `pull`, and `push`. Read-only audits, no-op checks, and fetches that do not change the checkout are intentionally not logged as mutations.
 
 
-### Private Git mirror
+### Private SQLite archive
 
-The local ledger is also mirrored to the dedicated private repository `gernalix/github-autosync-data`. It is deliberately **not** part of `ALLOWED_REPOSITORIES`: its own infrastructure push must not generate another autosync event and recursively feed itself.
+`~/.local/share/github-autosync/archive/private-archive.sqlite` stores normalized
+events, the exact source records and the immutable historical partitions. A
+transaction verifies the previous prefix and records the new events and their
+positions together. A partial write, changed prefix or conflicting ID fails
+without losing earlier history. The external journal remains available for
+recovery. Nothing in this path clones, resets, commits or pushes an archive.
+The `--no-data-mirror` flag remains accepted on existing service definitions.
+Normal code synchronization retains its own allowlist and writer.
 
-The service-owned checkout lives at:
+With the service idle, retain the previous private checkout and legacy cursor.
+Use an owner-only state directory and 0600 journal. Import once and verify
+offline with the following commands.
 
-```text
-/home/daniele/.local/state/codex-github-autosync/github-autosync-data
+```sh
+python3 -B activity_archive.py --import-history "$HOME/.local/state/codex-github-autosync/github-autosync-data"
+python3 -B activity_archive.py --verify
 ```
 
-Events are stored as daily JSONL files:
-
-```text
-activity/YYYY/MM/YYYY-MM-DD.jsonl
-```
-
-Each event has `schema_version=1` and a unique `event_id`. Legacy local rows without an ID receive a deterministic synthetic ID during export. One timer execution creates at most one data commit/push, even if it produced multiple events or touched multiple daily files.
-
-Mirror progress is persisted in:
-
-```text
-/home/daniele/.local/state/codex-github-autosync/activity-data-state.json
-```
-
-The cursor advances only after the remote push is verified. A crash after commit, after push, or before cursor persistence is therefore recoverable without duplicate rows: an ahead-only data checkout is pushed on the next run and already-exported `event_id` values are de-duplicated before the cursor advances.
-
-The local ledger remains the immediate recovery source; the private repository is the durable, remotely accessible history. Use `--no-data-mirror` only for tests or manual diagnostics.
+Readback checks the original journal and every old partition. A verified
+SQLite API backup is saved at `archive/backups/initial.sqlite`. Before future
+schema changes make another consistent backup under exclusive ownership,
+check integrity, foreign keys and logical equality, and migrate additively.
+Keep all recovery material private. Standard SQLite has no automatic encryption.
+The collector requires no credentials. Use 1Password for code synchronization.
 
 ## Runtime
 
 Canonical Fedora checkout:
 
 ```text
-/home/daniele/projects/github-autosync
+~/projects/github-autosync
 ```
 
 User units:

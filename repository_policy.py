@@ -37,6 +37,9 @@ ALLOWED_REPOSITORIES = frozenset(
 # Registry slug chatgpt-rdc-supervisor (R0106) uses chatgpt-browser-support-clean.
 # Exact GitHub owner/repository identities, not slugs, substrings or local paths.
 INACTIVE_AUTOSYNC_REMOTES = frozenset({
+    # Frozen data checkouts must stay outside manual reconciliation too.
+    "https://github.com/gernalix/github-autosync-data",
+    "https://github.com/gernalix/fedora-context-data",
     "https://github.com/gernalix/chrome-codex-switcher",
     "https://github.com/gernalix/codex-roadmap",
     "https://github.com/gernalix/datasette5",

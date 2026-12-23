@@ -1,13 +1,13 @@
 """Append-only local autosync activity journal, event validation and cursors.
 
-This layer does not synchronize remote Git repositories; its caller owns
-transport, retries and publication.
+Activity storage and verification live in activity_archive.py.
 """
 from __future__ import annotations
 from datetime import datetime, timezone
 import hashlib
 import json
 import os
+import stat
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -45,8 +45,23 @@ def append_activity(
         "detail": detail,
     }
     try:
-        state_dir.mkdir(parents=True, exist_ok=True)
-        with (state_dir / ACTIVITY_LOG_FILE).open("a", encoding="utf-8") as handle:
+        if state_dir != state_dir.resolve() or any(
+                os.path.lexists(p / ".git") for p in (state_dir, *state_dir.parents)):
+            raise AutosyncError("activity_storage_path")
+        state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        def owner_append(name, flags):
+            fd = os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+            try:
+                info = os.fstat(fd)
+                if info.st_uid != os.getuid() or info.st_nlink != 1 or not stat.S_ISREG(info.st_mode):
+                    raise AutosyncError("activity_storage_permissions")
+                if stat.S_IMODE(info.st_mode) != 0o600:
+                    os.fchmod(fd, 0o600)
+                return fd
+            except BaseException:
+                os.close(fd)
+                raise
+        with (state_dir / ACTIVITY_LOG_FILE).open("a", encoding="utf-8", opener=owner_append) as handle:
             handle.write(json.dumps(event, sort_keys=True, separators=(",", ":")) + "\n")
             handle.flush()
             os.fsync(handle.fileno())

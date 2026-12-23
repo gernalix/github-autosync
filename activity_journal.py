@@ -61,7 +61,7 @@ def append_activity(
             except BaseException:
                 os.close(fd)
                 raise
-        with (state_dir / ACTIVITY_LOG_FILE).open("a", encoding="utf-8", opener=owner_append) as handle:
+        with open(state_dir / ACTIVITY_LOG_FILE, "a", encoding="utf-8", opener=owner_append) as handle:
             handle.write(json.dumps(event, sort_keys=True, separators=(",", ":")) + "\n")
             handle.flush()
             os.fsync(handle.fileno())

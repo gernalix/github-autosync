@@ -428,6 +428,14 @@ insufficient. The owner rechecks the live canonical tip, branch, worktree
 registrations and absence of the original path before each deletion. It never
 removes a Desktop checkout. Periodic collection cannot use this path.
 
+The older Codex writer layout under `~/.codex/worktrees/<repository>/<task>`
+requires the same scoped review and private archive. The owner additionally
+checks the exact repository and task directory names, Codex actor UUID,
+isolated task record, candidate SHA and successful local test receipts. The
+recorded `main` or `master` must match the canonical branch. Before deleting
+each ref the owner checks the live default branch name and SHA together.
+A changed default, even at the same commit, preserves the remaining refs.
+
 The Python single-writer APIs used by MegaVault purification accept an optional
 `scope_guard` callback on task start/finish, terminal cleanup and reviewed
 worktree archival. They invoke it inside the existing repository lock before

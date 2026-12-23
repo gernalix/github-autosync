@@ -513,19 +513,30 @@ class ReviewedArchiveTests(unittest.TestCase):
                 (Path(receipt['preservation'])/'commits.bundle').unlink()
                 self.assertFalse(gc.preserved_integrated_history(payload,tip,'origin/main'))
 
-    def archived_codex_task(self, *, archive=True, outside=False):
+    def archived_codex_task(self, *, archive=True, outside=False, named=False, canonical="main"):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.object(writer, 'STATE_ROOT', root / 'state'))
         self.enterContext(patch.object(writer, 'WORKTREE_ROOT', root / 'worktrees'))
         self.enterContext(patch.object(Path, 'home', return_value=root))
         repo, remote, tree, task = self.fixture(root)
-        parent = root / ('other' if outside else '.codex/worktrees') / 'session'
+        folder = task['repo'].replace('/', '_') if named else 'session'
+        parent = root / ('other' if outside else '.codex/worktrees') / folder
         parent.mkdir(parents=True)
-        checkout = parent / repo.name
+        checkout = parent / (task['task_id'] if named else repo.name)
         writer._ok(repo, 'worktree', 'move', str(tree), str(checkout))
         tip = task['integrated_head']
         task.update(worktree=str(checkout), actor='codex-desktop:fixture',
                     head_sha=tip, integration_state='merged', integration='local-fast-forward')
+        if named:
+            actor_id = '01a15d5d-1567-7b20-915f-d9e72f0af83a'
+            actor = f'codex:{actor_id}:fixture' if canonical == 'master' else f'codex {actor_id} | fixture'
+            task.update(actor=actor, candidate_sha=tip, canonical_branch=canonical,
+                        local_tests=[{'exit_code': 0, 'argv_sha256': 'a' * 64}])
+            if canonical != 'main':
+                writer._ok(repo, 'push', 'origin', 'HEAD:refs/heads/' + canonical)
+                writer._ok(remote, 'symbolic-ref', 'HEAD', 'refs/heads/' + canonical)
+                writer._ok(repo, 'symbolic-ref', 'refs/remotes/origin/HEAD',
+                           'refs/remotes/origin/' + canonical)
         writer._atomic_json(writer._task_record(repo, task['task_id']), task)
         if archive:
             review = self.review(root, repo, checkout, task)
@@ -571,6 +582,44 @@ class ReviewedArchiveTests(unittest.TestCase):
         self.assertEqual(new_tip, writer._ok(remote, 'rev-parse', 'main'))
         self.assertEqual((saved / 'original/integrated.txt').read_text(), 'integrated\n')
         self.assertTrue(gc.preserved_integrated_history(task, task['integrated_head'], 'origin/main'))
+
+    def test_named_archived_codex_task_requires_scoped_review_on_live_default(self):
+        for canonical in ('main', 'master'):
+            with self.subTest(canonical=canonical):
+                repo, remote, task, saved = self.archived_codex_task(named=True, canonical=canonical)
+                self.assertEqual([], gc.collect_record(task)['removed'])
+                self.assertEqual([], self.collect_codex_task(task, preservation_chat_id=None)['removed'])
+                self.assert_task_refs(repo, remote, task)
+                receipt = self.collect_codex_task(task)
+                self.assertEqual(['remote-branch', 'local-branch'], receipt['removed'])
+                self.assert_task_refs(repo, remote, task, present=False)
+                self.assertEqual(task['merge_sha'], writer._ok(remote, 'rev-parse', 'HEAD'))
+                self.assertTrue((saved / 'original/integrated.txt').is_file())
+                self.assertTrue(gc._preserved_worktree(task, task['merge_sha'], require_private=True))
+
+    def test_named_archived_codex_task_rejects_missing_or_mismatched_proof(self):
+        repo, remote, task, saved = self.archived_codex_task(named=True)
+        record = writer._task_record(repo, task['task_id'])
+        for change in (dict(actor='codex'), dict(actor='other'), dict(coordination='other'),
+                       dict(candidate_sha='0' * 40), dict(canonical_branch='other'),
+                       dict(local_tests=[]), dict(local_tests=[{'exit_code': 1, 'argv_sha256': 'a' * 64}]),
+                       dict(local_tests=[{'exit_code': 0}]), dict(pr_number=1)):
+            with self.subTest(change=change):
+                writer._atomic_json(record, {**task, **change})
+                if change.get('canonical_branch'):
+                    writer._ok(repo, 'push', 'origin', 'HEAD:refs/heads/other')
+                self.assertEqual([], self.collect_codex_task(task)['removed'])
+                self.assert_task_refs(repo, remote, task)
+        writer._atomic_json(record, task)
+        (saved / 'original').rename(saved / 'withheld')
+        self.assertEqual([], self.collect_codex_task(task)['removed'])
+        self.assert_task_refs(repo, remote, task)
+
+    def test_named_codex_archive_default_switch_preserves_refs_even_at_same_sha(self):
+        repo, remote, task, _ = self.archived_codex_task(named=True, canonical='master')
+        writer._ok(remote, 'symbolic-ref', 'HEAD', 'refs/heads/main')
+        self.assertEqual([], self.collect_codex_task(task)['removed'])
+        self.assert_task_refs(repo, remote, task)
 
     def test_codex_archive_cannot_be_replaced_by_ref_only_receipt(self):
         repo, remote, task, _ = self.archived_codex_task(archive=False)

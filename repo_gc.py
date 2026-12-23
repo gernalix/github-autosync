@@ -258,28 +258,55 @@ def preserve_integrated_ref(payload, tip, base, chat_id, *, scope_guard, task_id
     return receipt
 
 
+def _named_codex_archive(payload, repo, source, tip):
+    """Recognize the writer's earlier <repository>/<task> checkout layout."""
+    task_id = payload.get('task_id', '')
+    tests = payload.get('local_tests')
+    actor = str(payload.get('actor', ''))
+    if (not re.fullmatch(r'[A-Za-z0-9._-]{1,80}', task_id)
+            or task_id in {'.', '..'}
+            or not re.match(r'^codex[: ][0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}(?=[: ]|$)', actor)
+            or payload.get('coordination') != 'isolated-branch'
+            or payload.get('candidate_sha') != tip
+            or not isinstance(tests, list) or not tests
+            or not all(isinstance(t, dict) and type(t.get('exit_code')) is int
+                       and t['exit_code'] == 0
+                       and re.fullmatch(r'[0-9a-f]{64}', str(t.get('argv_sha256', '')))
+                       for t in tests)):
+        return False
+    slug = writer._repo_slug(repo)
+    folder = re.sub(r'[^A-Za-z0-9._-]+', '_', slug)
+    return (slug == payload['repo'] and source.parent.name == folder
+            and source.name == task_id and payload.get('canonical_branch') in ('main', 'master')
+            and writer._canonical_branch(repo) == payload['canonical_branch'])
+
+
 def _archived_codex_refs(payload, tip, reviewed_main, *, before_delete=False):
-    """Authorize only refs of an absent, privately archived Desktop task."""
+    """Authorize only refs of an absent, privately archived Codex task."""
     repo = Path(payload['repo_path'])
     source = Path(payload['worktree'])
     root = Path.home() / '.codex/worktrees'
-    if (source.parent.parent != root or source.name != repo.name
-            or not str(payload.get('actor', '')).startswith('codex-desktop:')
+    canonical = payload.get('canonical_branch')
+    desktop = (source.name == repo.name and canonical == 'main'
+               and str(payload.get('actor', '')).startswith('codex-desktop:'))
+    if (source.parent.parent != root
             or payload.get('status') != 'merged' or payload.get('integration_state') != 'merged'
             or payload.get('integration') != 'local-fast-forward' or payload.get('pr_number')
-            or payload.get('canonical_branch') != 'main' or not c3_allows(payload)
-            or payload['repo'].lower() == writer.ROADMAP_REPOSITORY.lower()
+            or not c3_allows(payload) or payload['repo'].lower() == writer.ROADMAP_REPOSITORY.lower()
             or payload['branch'] != 'task/' + payload.get('task_id', '')
-            or any(payload.get(k) != tip for k in ('head_sha', 'integrated_head', 'merge_sha'))):
+            or any(payload.get(k) != tip for k in ('head_sha', 'integrated_head', 'merge_sha'))
+            or (not desktop and not _named_codex_archive(payload, repo, source, tip))):
         return False
-    tracking = writer._git(repo, 'rev-parse', '--verify', 'refs/remotes/origin/main')
+    tracking = writer._git(repo, 'rev-parse', '--verify', 'refs/remotes/origin/' + canonical)
     if (tracking.returncode or tracking.stdout.strip() != reviewed_main
             or writer._git(repo, 'merge-base', '--is-ancestor', tip, reviewed_main).returncode
             or not _preserved_worktree(payload, tip, require_private=True)):
         return False
     if before_delete:
-        main = writer._git(repo, 'ls-remote', '--heads', 'origin', 'refs/heads/main', timeout=20)
-        if main.returncode or main.stdout.split() != [reviewed_main, 'refs/heads/main']:
+        default_ref = 'refs/heads/' + canonical
+        live = writer._git(repo, 'ls-remote', '--symref', 'origin', 'HEAD', default_ref, timeout=20)
+        if live.returncode or live.stdout.split() != [
+                'ref:', default_ref, 'HEAD', reviewed_main, 'HEAD', reviewed_main, default_ref]:
             return False
         ref = 'refs/heads/' + payload['branch']
         head = writer._git(repo, 'rev-parse', '--verify', ref)

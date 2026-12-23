@@ -180,6 +180,10 @@ safety:
   - Opt-in audit reads cached local Git evidence without network, repair, deployment or writeback.
   - C3 is a frozen archive; no active Git operation depends on its runtime.
   - Git recovery preserves dirty or divergent user work.
+  - Scoped cleanup of archived Codex task refs requires the preserved original
+    and a verified private bundle. Named task directories additionally require
+    a matching tested candidate. Recheck the live default branch and commit
+    before each deletion.
   - Queued follow-ups preserve the published ancestry and exact open PR ownership,
     use normal non-force push, and require exact remote readback before clearing stale
     integration failures.
@@ -208,7 +212,7 @@ references:
   c2: Historical-only schema name; no C2/C3 dispatch or lifecycle writes.
   megavault: /home/daniele/MegaVault/megavault.sqlite
 freshness:
-  reviewed_commit: 4d020121b050b140e04e3a6a5fa2f41f248ca053
+  reviewed_commit: 7d40a567a6ec44fc52f2820e29b1370834a67340
   watch_paths:
   - github_credentials.py
   - private_bootstrap.py
